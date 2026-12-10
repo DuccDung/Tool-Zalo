@@ -10,10 +10,10 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> [1/6] Cai dat git va Node.js 22 (AlmaLinux 9 AppStream)..."
+echo "==> [1/6] Cai dat git, Node.js 22 va npm (AlmaLinux 9 AppStream)..."
 dnf module reset -y nodejs >/dev/null 2>&1 || true
 dnf module enable -y nodejs:22
-dnf install -y git nodejs
+dnf install -y git nodejs npm
 
 NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
 if [[ "${NODE_MAJOR}" -lt 22 ]]; then
