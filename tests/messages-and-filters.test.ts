@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import { AuthStore } from '../src/auth-store.js';
 import { BotPool } from '../src/bot-pool.js';
 import { FilterStore, defaultFilterSettings } from '../src/filter-store.js';
-import { compileFilter, evaluateFilter } from '../src/keyword-matcher.js';
+import { collectFilterDetails, compileFilter, evaluateFilter, fastMatchFilter } from '../src/keyword-matcher.js';
 import { MessageHub } from '../src/message-hub.js';
 import { createLocalServer } from '../src/server.js';
 import { SessionStore } from '../src/session-store.js';
@@ -78,7 +78,7 @@ class MockLiveSession implements ZaloLiveSession {
       throw new Error('Zalo timeout');
     }
     this.replied.push({ target, text, quoteAndMention });
-    return { msgId: `reply-${this.replied.length}`, reusedSocket: true };
+    return { msgId: `reply-${this.replied.length}`, reusedSocket: true, protocol: 'h2' as const };
   }
 
   emitGroupText(groupId: string, msgId: string, senderId: string, senderName: string, content: string): void {
@@ -206,6 +206,39 @@ describe('KeywordMatcher & FilterStore', () => {
     const store2 = new FilterStore(dir);
     assert.deepEqual(store2.get('user-1'), saved);
     assert.equal(store2.get('user-2').autoAccept, false);
+  });
+
+  it('fastMatchFilter matches evaluateFilter even with regex metacharacters and NFD Vietnamese accents', () => {
+    const compiled = compileFilter({
+      ...defaultFilterSettings(),
+      enabled: true,
+      groupIds: ['1001'],
+      includeKeywords: ['HN -> BG', '300k+', '(gấp)', 'Nội Bài'],
+      includeMode: 'any',
+      excludeKeywords: ['[đã nhận]', 'hủy.'],
+    });
+
+    const cases = [
+      { g: '1001', text: '1 khách HN -> BG đón ngay' },
+      { g: '1001', text: 'Có đơn 300k+ cần xe' },
+      { g: '1001', text: 'Khách (gấp) Mỹ Đình' },
+      { g: '1001', text: 'Đi ' + 'Nội Bài'.normalize('NFD') + ' 15h' },
+      { g: '1001', text: 'HN -> BG [đã nhận] cảm ơn' },
+      { g: '1001', text: '300k+ hủy. rồi nhé' },
+      { g: '1001', text: '300k+ hủy rồi nhé' }, // literal dot in exclude must NOT act as regex wildcard
+      { g: '9999', text: 'HN -> BG 300k+' },
+    ];
+
+    for (const c of cases) {
+      const fast = fastMatchFilter(compiled, c.g, c.text);
+      const details = collectFilterDetails(compiled, fast);
+      const full = evaluateFilter(compiled, c.g, c.text);
+      assert.deepEqual(details, full);
+      assert.equal(fast.matched, full.matched);
+    }
+    // Verify literal dot in 'hủy.' did NOT falsely exclude 'hủy rồi'
+    assert.equal(fastMatchFilter(compiled, '1001', '300k+ hủy rồi nhé').matched, true);
+    assert.equal(fastMatchFilter(compiled, '1001', '300k+ hủy. rồi nhé').matched, false);
   });
 });
 
@@ -338,6 +371,118 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(autoMsg.status, 'accepted');
       assert.equal(autoMsg.replyMode, 'auto');
     } finally {
+      pool.shutdown();
+      await localServer.close();
+    }
+  });
+
+  it('streams incremental Delta SSE (msg_add / msg_update) and keeps 65s HTTP Keep-Alive', async () => {
+    const dir = createTempDir();
+    const gw = new MockGateway();
+    const store = new SessionStore(dir);
+    const auth = new AuthStore(dir);
+    const filters = new FilterStore(dir);
+    const pool = new BotPool({ store, gateway: gw });
+    const hub = new MessageHub(pool, filters);
+    const localServer = createLocalServer(pool, auth, filters, hub);
+    const bound = await localServer.listen('127.0.0.1', 0);
+    const base = `http://127.0.0.1:${bound.port}`;
+
+    assert.equal(localServer.server.keepAliveTimeout >= 60_000, true);
+
+    const sseAbort = new AbortController();
+    try {
+      const reg = await fetch(`${base}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '0955555555', password: 'password5', displayName: 'Delta User' }),
+      });
+      const cookie = reg.headers.get('set-cookie')!.split(';')[0]!;
+
+      const b = ((await (await fetch(`${base}/api/bots`, { method: 'POST', headers: { Cookie: cookie } })).json()) as {
+        bot: { id: string };
+      }).bot;
+      await waitFor(() => pool.get(b.id).status === 'qr');
+      const s = gw.complete(0, '520001', 'Bot Delta');
+      await waitFor(() => pool.get(b.id).status === 'online');
+
+      await fetch(`${base}/api/filters`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          enabled: true,
+          groupIds: ['1001'],
+          includeKeywords: ['Hải Phòng'],
+          autoAccept: false,
+        }),
+      });
+
+      const sseRes = await fetch(`${base}/api/events`, {
+        headers: { Cookie: cookie },
+        signal: sseAbort.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const receivedEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+
+      const pump = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sep;
+            while ((sep = buffer.indexOf('\n\n')) !== -1) {
+              const rawFrame = buffer.slice(0, sep);
+              buffer = buffer.slice(sep + 2);
+              let ev = 'message';
+              let dataStr = '';
+              for (const line of rawFrame.split('\n')) {
+                if (line.startsWith('event:')) ev = line.slice(6).trim();
+                else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+              }
+              if (dataStr) {
+                receivedEvents.push({ event: ev, data: JSON.parse(dataStr) as Record<string, unknown> });
+              }
+            }
+          }
+        } catch {
+          // Expected abort on teardown.
+        }
+      })();
+
+      // Initial snapshot sends full `messages` event.
+      await waitFor(() => receivedEvents.some((e) => e.event === 'messages'));
+      const snapshotCountBefore = receivedEvents.filter((e) => e.event === 'messages').length;
+
+      // Incoming matched order must stream as lightweight `msg_add` delta!
+      s.emitGroupText('1001', 'delta-1', 'driver-1', 'Bác Tài', '2 khách đi Hải Phòng 400k');
+      await waitFor(() => receivedEvents.some((e) => e.event === 'msg_add'));
+      const addEvent = receivedEvents.find((e) => e.event === 'msg_add')!;
+      const addedMsg = addEvent.data.message as { id: string; msgId: string; matched: boolean };
+      assert.equal(addedMsg.msgId, 'delta-1');
+      assert.equal(addedMsg.matched, true);
+      assert.equal(receivedEvents.filter((e) => e.event === 'messages').length, snapshotCountBefore);
+
+      // Accepting order must stream as `msg_update` delta with protocol='h2'!
+      const acc = await fetch(`${base}/api/messages/${addedMsg.id}/accept`, {
+        method: 'POST',
+        headers: { Cookie: cookie },
+      });
+      assert.equal(acc.status, 200);
+      await waitFor(() => receivedEvents.some((e) => e.event === 'msg_update'));
+      const updEvent = receivedEvents.find((e) => e.event === 'msg_update')!;
+      const updatedMsg = updEvent.data.message as { id: string; status: string; replyProtocol: string };
+      assert.equal(updatedMsg.id, addedMsg.id);
+      assert.equal(updatedMsg.status, 'accepted');
+      assert.equal(updatedMsg.replyProtocol, 'h2');
+
+      sseAbort.abort();
+      await pump;
+    } finally {
+      sseAbort.abort();
       pool.shutdown();
       await localServer.close();
     }

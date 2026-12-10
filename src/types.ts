@@ -69,6 +69,8 @@ export interface IncomingMessage {
   senderName: string;
   content: unknown;
   timestamp: number;
+  wsArrivedAt?: number;
+  decodeMs?: number;
   quote: SendMessageQuote;
 }
 
@@ -90,6 +92,7 @@ export interface SessionEvents {
 export interface ReplyReceipt {
   msgId: string;
   reusedSocket?: boolean;
+  protocol?: 'h2' | 'h1';
 }
 
 export interface ZaloLiveSession {
@@ -157,8 +160,15 @@ export interface FeedMessage {
   replyMode: 'manual' | 'auto' | null;
   replyLatencyMs: number | null;
   replyLocalMs: number | null;
+  decodeMs: number | null;
+  replyProtocol: 'h2' | 'h1' | null;
   replyReusedSocket: boolean | null;
   replyTextUsed: string | null;
   replyError: string | null;
   repliedAt: number | null;
 }
+
+export type MessageHubEvent =
+  | { type: 'reset'; messages: FeedMessage[] }
+  | { type: 'add'; message: FeedMessage }
+  | { type: 'update'; message: FeedMessage };

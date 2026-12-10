@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rename as renameAsync, unlink as unlinkAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { BotRecord, SavedSession } from './types.js';
 
@@ -50,6 +51,21 @@ function atomicWrite(targetFile: string, content: string): void {
   }
 }
 
+async function atomicWriteAsync(targetFile: string, content: string): Promise<void> {
+  const tempFile = `${targetFile}.${randomUUID()}.tmp`;
+  try {
+    await writeFileAsync(tempFile, content, { mode: 0o600, flag: 'wx' });
+    await renameAsync(tempFile, targetFile);
+  } catch (error) {
+    try {
+      await unlinkAsync(tempFile);
+    } catch {
+      // Ignore best-effort temp cleanup failure.
+    }
+    throw error;
+  }
+}
+
 function assertBotId(botId: string): void {
   if (!BOT_ID_PATTERN.test(botId)) {
     throw new SessionStoreError('storage', 'Mã bot không hợp lệ.');
@@ -71,6 +87,7 @@ export class SessionStore {
   readonly botsFile: string;
   readonly keyFile: string;
   private cachedKey: Buffer | null = null;
+  private readonly writeQueues = new Map<string, Promise<void>>();
 
   constructor(dataDir: string, private readonly envKey?: string) {
     this.dataDir = resolve(dataDir);
@@ -214,35 +231,72 @@ export class SessionStore {
     }
   }
 
-  saveSession(botId: string, session: SavedSession): void {
+  private encodeSessionRecord(botId: string, session: SavedSession): { file: string; serialized: string } {
     const file = this.sessionPath(botId);
     if (!ACCOUNT_ID_PATTERN.test(session.accountId)) {
       throw new SessionStoreError('storage', 'UID tài khoản Zalo không hợp lệ.');
     }
+    const key = this.getKey();
+    const plaintext = Buffer.from(JSON.stringify(session), 'utf8');
+    if (plaintext.length > MAX_SESSION_BYTES) {
+      throw new Error('session payload too large');
+    }
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(JSON.stringify([1, botId, session.accountId])));
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const record: EncryptedRecord = {
+      version: 1,
+      botId,
+      accountId: session.accountId,
+      updatedAt: new Date().toISOString(),
+      iv: iv.toString('base64'),
+      tag: cipher.getAuthTag().toString('base64'),
+      data: encrypted.toString('base64'),
+    };
+    return { file, serialized: JSON.stringify(record) };
+  }
+
+  saveSession(botId: string, session: SavedSession): void {
     try {
-      const key = this.getKey();
-      const plaintext = Buffer.from(JSON.stringify(session), 'utf8');
-      if (plaintext.length > MAX_SESSION_BYTES) {
-        throw new Error('session payload too large');
-      }
-      const iv = randomBytes(12);
-      const cipher = createCipheriv('aes-256-gcm', key, iv);
-      cipher.setAAD(Buffer.from(JSON.stringify([1, botId, session.accountId])));
-      const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-      const record: EncryptedRecord = {
-        version: 1,
-        botId,
-        accountId: session.accountId,
-        updatedAt: new Date().toISOString(),
-        iv: iv.toString('base64'),
-        tag: cipher.getAuthTag().toString('base64'),
-        data: encrypted.toString('base64'),
-      };
-      atomicWrite(file, JSON.stringify(record));
+      const { file, serialized } = this.encodeSessionRecord(botId, session);
+      atomicWrite(file, serialized);
     } catch (error) {
       if (error instanceof SessionStoreError) throw error;
       throw new SessionStoreError('storage', 'Không lưu được phiên Zalo xuống đĩa.');
     }
+  }
+
+  saveSessionAsync(botId: string, session: SavedSession): Promise<void> {
+    let encoded: { file: string; serialized: string };
+    try {
+      encoded = this.encodeSessionRecord(botId, session);
+    } catch (error) {
+      if (error instanceof SessionStoreError) return Promise.reject(error);
+      return Promise.reject(new SessionStoreError('storage', 'Không lưu được phiên Zalo xuống đĩa.'));
+    }
+
+    const previous = this.writeQueues.get(botId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => atomicWriteAsync(encoded.file, encoded.serialized))
+      .catch((error) => {
+        if (error instanceof SessionStoreError) throw error;
+        throw new SessionStoreError('storage', 'Không lưu được phiên Zalo xuống đĩa.');
+      });
+
+    const tracker = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.writeQueues.set(botId, tracker);
+    void tracker.finally(() => {
+      if (this.writeQueues.get(botId) === tracker) {
+        this.writeQueues.delete(botId);
+      }
+    });
+
+    return next;
   }
 
   deleteSession(botId: string): void {

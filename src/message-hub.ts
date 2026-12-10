@@ -2,8 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { BotPool, PoolError } from './bot-pool.js';
 import { FilterStore } from './filter-store.js';
-import { evaluateFilter } from './keyword-matcher.js';
-import type { FeedMessage, IncomingMessage, ReplyReceipt, ReplyTarget, ZaloLiveSession } from './types.js';
+import { collectFilterDetails, evaluateFilter, fastMatchFilter } from './keyword-matcher.js';
+import type {
+  FeedMessage,
+  IncomingMessage,
+  MessageHubEvent,
+  ReplyReceipt,
+  ReplyTarget,
+  ZaloLiveSession,
+} from './types.js';
 
 interface StoredEntry {
   message: FeedMessage;
@@ -19,9 +26,10 @@ export class MessageHub {
   private readonly byOwner = new Map<string, StoredEntry[]>();
   private readonly byId = new Map<string, StoredEntry>();
   private readonly seenKeys = new Map<string, number>();
-  private readonly listeners = new Set<(ownerId: string, messages: FeedMessage[]) => void>();
-  private readonly pendingImmediate = new Set<string>();
-  private readonly pendingDelayed = new Map<string, NodeJS.Timeout>();
+  private readonly listeners = new Set<(ownerId: string, event: MessageHubEvent) => void>();
+  private readonly queuedFastAdds = new Map<string, FeedMessage[]>();
+  private readonly queuedNormalAdds = new Map<string, FeedMessage[]>();
+  private readonly pendingDelayedTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
     private readonly pool: BotPool,
@@ -32,47 +40,103 @@ export class MessageHub {
     });
   }
 
-  subscribe(listener: (ownerId: string, messages: FeedMessage[]) => void): () => void {
+  subscribe(listener: (ownerId: string, event: MessageHubEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  private flushEmit(ownerId: string): void {
-    const delayed = this.pendingDelayed.get(ownerId);
-    if (delayed) {
-      clearTimeout(delayed);
-      this.pendingDelayed.delete(ownerId);
-    }
-    this.pendingImmediate.delete(ownerId);
+  private emitRaw(ownerId: string, event: MessageHubEvent): void {
     if (this.listeners.size === 0) return;
-    const list = this.list(ownerId);
     for (const listener of this.listeners) {
       try {
-        listener(ownerId, list);
+        listener(ownerId, event);
       } catch {
         // Isolate subscriber errors.
       }
     }
   }
 
-  private scheduleEmit(ownerId: string, priority: 'fast' | 'normal'): void {
+  private clearQueuedForOwner(ownerId: string): void {
+    this.queuedFastAdds.delete(ownerId);
+    this.queuedNormalAdds.delete(ownerId);
+    const timer = this.pendingDelayedTimers.get(ownerId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingDelayedTimers.delete(ownerId);
+    }
+  }
+
+  private flushFastAdds(ownerId: string): void {
+    const queue = this.queuedFastAdds.get(ownerId);
+    if (!queue || queue.length === 0) return;
+    this.queuedFastAdds.delete(ownerId);
+    for (let i = 0; i < queue.length; i++) {
+      this.emitRaw(ownerId, { type: 'add', message: queue[i]! });
+    }
+  }
+
+  private flushNormalAdds(ownerId: string): void {
+    const timer = this.pendingDelayedTimers.get(ownerId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingDelayedTimers.delete(ownerId);
+    }
+    const queue = this.queuedNormalAdds.get(ownerId);
+    if (!queue || queue.length === 0) return;
+    this.queuedNormalAdds.delete(ownerId);
+    for (let i = 0; i < queue.length; i++) {
+      this.emitRaw(ownerId, { type: 'add', message: queue[i]! });
+    }
+  }
+
+  private emitReset(ownerId: string): void {
+    this.clearQueuedForOwner(ownerId);
     if (this.listeners.size === 0) return;
-    if (priority === 'fast') {
-      if (this.pendingImmediate.has(ownerId)) return;
-      this.pendingImmediate.add(ownerId);
-      setImmediate(() => {
-        if (this.pendingImmediate.has(ownerId)) this.flushEmit(ownerId);
-      });
+    this.emitRaw(ownerId, { type: 'reset', messages: this.list(ownerId) });
+  }
+
+  private scheduleAdd(ownerId: string, message: FeedMessage, priority: 'instant' | 'fast' | 'normal'): void {
+    if (this.listeners.size === 0) return;
+    if (priority === 'instant') {
+      // Matched manual order: deliver delta immediately (0ms delay) so user can tap immediately.
+      this.flushFastAdds(ownerId);
+      this.emitRaw(ownerId, { type: 'add', message });
       return;
     }
-    if (this.pendingImmediate.has(ownerId) || this.pendingDelayed.has(ownerId)) return;
-    const timer = setTimeout(() => {
-      this.flushEmit(ownerId);
-    }, IDLE_EMIT_COALESCE_MS);
-    timer.unref();
-    this.pendingDelayed.set(ownerId, timer);
+    if (priority === 'fast') {
+      let queue = this.queuedFastAdds.get(ownerId);
+      if (!queue) {
+        queue = [];
+        this.queuedFastAdds.set(ownerId, queue);
+        setImmediate(() => {
+          this.flushFastAdds(ownerId);
+        });
+      }
+      queue.push(message);
+      return;
+    }
+    let queue = this.queuedNormalAdds.get(ownerId);
+    if (!queue) {
+      queue = [];
+      this.queuedNormalAdds.set(ownerId, queue);
+    }
+    queue.push(message);
+    if (!this.pendingDelayedTimers.has(ownerId)) {
+      const timer = setTimeout(() => {
+        this.flushNormalAdds(ownerId);
+      }, IDLE_EMIT_COALESCE_MS);
+      timer.unref();
+      this.pendingDelayedTimers.set(ownerId, timer);
+    }
+  }
+
+  private emitUpdate(ownerId: string, message: FeedMessage): void {
+    if (this.listeners.size === 0) return;
+    // Guarantee ordering: flush any pending add for this owner before sending its update.
+    this.flushFastAdds(ownerId);
+    this.emitRaw(ownerId, { type: 'update', message });
   }
 
   list(ownerId: string): FeedMessage[] {
@@ -87,7 +151,7 @@ export class MessageHub {
       this.byId.delete(entry.message.id);
     }
     this.byOwner.set(ownerId, []);
-    this.flushEmit(ownerId);
+    this.emitReset(ownerId);
   }
 
   reevaluateUserMessages(ownerId: string): void {
@@ -101,7 +165,7 @@ export class MessageHub {
       entry.message.matchedKeywords = result.matchedKeywords;
       entry.message.excludedBy = result.excludedBy;
     }
-    this.flushEmit(ownerId);
+    this.emitReset(ownerId);
   }
 
   handleIncoming(incoming: IncomingMessage, session: ZaloLiveSession): void {
@@ -113,7 +177,7 @@ export class MessageHub {
 
     const dedupeKey = `${ownerId}:${incoming.threadId}:${incoming.msgId}`;
     if (this.seenKeys.has(dedupeKey)) return;
-    const hrStart = performance.now();
+    const hrStart = incoming.wsArrivedAt ?? performance.now();
     const receivedAt = Date.now();
     this.seenKeys.set(dedupeKey, receivedAt);
     if (this.seenKeys.size > MAX_SEEN_KEYS) {
@@ -127,7 +191,7 @@ export class MessageHub {
       incoming.content.length > MAX_CONTENT_LENGTH
         ? incoming.content.slice(0, MAX_CONTENT_LENGTH)
         : incoming.content;
-    const evalResult = evaluateFilter(compiled, incoming.threadId, content);
+    const fastEval = fastMatchFilter(compiled, incoming.threadId, content);
 
     const target: ReplyTarget = {
       threadId: incoming.threadId,
@@ -137,15 +201,17 @@ export class MessageHub {
       quote: incoming.quote,
     };
 
-    const shouldAutoAccept = evalResult.matched && settings.autoAccept;
+    const shouldAutoAccept = fastEval.matched && settings.autoAccept;
 
-    // HOT PATH FIRST: launch TLS write BEFORE allocating UUID/FeedMessage or serializing SSE!
+    // HOT PATH FIRST: launch TLS/HTTP2 write BEFORE highlight arrays, UUID allocation, or SSE!
     let autoPromise: Promise<ReplyReceipt> | null = null;
     let autoLocalMs: number | null = null;
     if (shouldAutoAccept) {
       autoPromise = session.replyMessage(target, settings.replyText, false);
       autoLocalMs = Number((performance.now() - hrStart).toFixed(2));
     }
+
+    const evalResult = collectFilterDetails(compiled, fastEval);
 
     const message: FeedMessage = {
       id: randomUUID(),
@@ -167,6 +233,8 @@ export class MessageHub {
       replyMode: shouldAutoAccept ? 'auto' : null,
       replyLatencyMs: null,
       replyLocalMs: autoLocalMs,
+      decodeMs: incoming.decodeMs ?? null,
+      replyProtocol: null,
       replyReusedSocket: null,
       replyTextUsed: null,
       replyError: null,
@@ -189,11 +257,11 @@ export class MessageHub {
 
     if (autoPromise) {
       void this.finalizeReply(entry, autoPromise, settings.replyText, 'auto', hrStart, autoLocalMs!);
-      this.scheduleEmit(ownerId, 'fast');
+      this.scheduleAdd(ownerId, message, 'fast');
       return;
     }
 
-    this.scheduleEmit(ownerId, evalResult.matched ? 'fast' : 'normal');
+    this.scheduleAdd(ownerId, message, evalResult.matched ? 'instant' : 'normal');
   }
 
   async accept(ownerId: string, messageId: string, overrideText?: string): Promise<FeedMessage> {
@@ -246,6 +314,7 @@ export class MessageHub {
       entry.message.replyTextUsed = text;
       entry.message.replyError = null;
       entry.message.replyLocalMs = localMs;
+      entry.message.replyProtocol = receipt.protocol ?? null;
       entry.message.replyReusedSocket = receipt.reusedSocket ?? null;
       entry.message.replyLatencyMs = Math.max(1, Math.round(performance.now() - hrStart));
       entry.message.repliedAt = Date.now();
@@ -256,6 +325,6 @@ export class MessageHub {
       entry.message.replyError =
         error instanceof Error && error.message ? error.message : 'Gửi phản hồi nhận đơn thất bại.';
     }
-    this.scheduleEmit(entry.message.ownerId, 'fast');
+    this.emitUpdate(entry.message.ownerId, entry.message);
   }
 }

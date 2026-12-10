@@ -204,6 +204,19 @@ export class BotInstance {
     }
   }
 
+  private async saveLatestCookieAsyncBestEffort(generation: number): Promise<void> {
+    if (generation !== this.generation || this.status !== 'online' || !this.session) return;
+    try {
+      const exported = this.session.exportSession();
+      await this.store.saveSessionAsync(this.id, exported);
+    } catch {
+      if (generation !== this.generation || this.status !== 'online') return;
+      this.warning = 'Không thể cập nhật tệp phiên Zalo mới nhất xuống đĩa.';
+      this.updatedAt = new Date().toISOString();
+      this.onStateChange();
+    }
+  }
+
   private release(): void {
     this.generation++;
     this.clearTimers();
@@ -443,8 +456,8 @@ export class BotInstance {
         if (generation !== this.generation || this.status !== 'online' || !this.session) return;
         const handler = this.getMessageHandler();
         if (!handler) return;
-        void Promise.resolve(
-          handler(
+        try {
+          const maybePromise = handler(
             {
               ...incoming,
               ownerId: this.ownerId,
@@ -452,10 +465,15 @@ export class BotInstance {
               botAccountId: session.accountId,
             },
             session,
-          ),
-        ).catch(() => {
-          // Isolate per-message handler errors so listener never crashes.
-        });
+          );
+          if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+            (maybePromise as Promise<void>).catch(() => {
+              // Isolate async per-message handler errors so listener never crashes.
+            });
+          }
+        } catch {
+          // Isolate sync per-message handler errors so listener never crashes.
+        }
       },
     });
 
@@ -466,7 +484,7 @@ export class BotInstance {
     clearInterval(this.cookieSaveTimer);
     this.cookieSaveTimer = setInterval(() => {
       if (generation !== this.generation || this.status !== 'online') return;
-      this.saveLatestCookieBestEffort();
+      void this.saveLatestCookieAsyncBestEffort(generation);
     }, this.timing.cookieSaveIntervalMs);
     this.cookieSaveTimer.unref();
   }

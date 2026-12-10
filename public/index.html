@@ -1306,17 +1306,65 @@
       renderAccount();
     }
 
-    /* Render Tab 1: Orders */
-    function renderOrders(force = false) {
-      updateStatusIndicators();
-      let items = currentMessages;
-      if (feedFilter === 'matched') items = currentMessages.filter((m) => m.matched);
-      else if (feedFilter === 'accepted') items = currentMessages.filter((m) => m.status === 'accepted');
+    /* Render Tab 1: Orders (Full & Delta Patch) */
+    function isOrderVisibleInFilter(m) {
+      if (feedFilter === 'matched') return Boolean(m.matched);
+      if (feedFilter === 'accepted') return m.status === 'accepted';
+      return true;
+    }
 
-      const online = currentBots.filter((b) => b.status === 'online').length;
-      const sig = `${feedFilter}|${online}|` + items.map((m) =>
+    function renderOrderRowHtml(m) {
+      const rowClass = m.status === 'accepted'
+        ? 'order-row accepted'
+        : m.status === 'failed'
+          ? 'order-row failed'
+          : m.matched
+            ? 'order-row matched'
+            : 'order-row';
+
+      let actionHtml;
+      if (m.status === 'accepted') {
+        const latency = m.replyLatencyMs !== null ? `${m.replyLatencyMs}ms` : 'OK';
+        const modeTxt = m.replyMode === 'auto' ? 'Tự động nhận' : 'Nhận thủ công';
+        const protoTxt = m.replyProtocol === 'h2' ? ' · HTTP/2' : m.replyProtocol === 'h1' ? ' · HTTP/1.1' : '';
+        const decodeTxt = typeof m.decodeMs === 'number' ? ` · Giải mã: ${m.decodeMs}ms` : '';
+        const localTxt = m.replyLocalMs !== null ? ` · Xử lý máy: ${m.replyLocalMs}ms` : '';
+        const sockTxt = m.replyReusedSocket === true ? ' · Socket nóng' : m.replyReusedSocket === false ? ' · Socket mới' : '';
+        const title = `${modeTxt}${protoTxt}${decodeTxt}${localTxt} · Tổng Zalo: ${latency}${sockTxt}`;
+        actionHtml = `<span class="accepted-pill" title="${escapeHtml(title)}">✓ ${latency}</span>`;
+      } else if (m.status === 'accepting') {
+        actionHtml = `<button type="button" class="accept-btn" disabled>Đang gửi…</button>`;
+      } else {
+        actionHtml = `<button type="button" class="accept-btn" data-accept="${m.id}">⚡ Nhận</button>`;
+      }
+
+      return `
+        <article class="${rowClass}" data-msg-id="${m.id}">
+          <div class="order-body">
+            <div class="order-meta">
+              <span class="group-tag" title="${escapeHtml(m.groupName)}">${escapeHtml(m.groupName)}</span>
+              <span class="sender-name">${escapeHtml(m.senderName)}</span>
+              <span class="msg-time" data-ts="${m.receivedAt}">· ${shortAge(m.receivedAt)}</span>
+            </div>
+            <div class="order-text">${highlightContent(m.content, m.matchedKeywords)}</div>
+            ${m.status === 'failed' && m.replyError ? `<div class="order-err">${escapeHtml(m.replyError)}</div>` : ''}
+          </div>
+          <div class="order-action">${actionHtml}</div>
+        </article>
+      `;
+    }
+
+    function computeOrdersRenderSig(items, online) {
+      return `${feedFilter}|${online}|` + items.map((m) =>
         `${m.id}:${m.status}:${m.replyLatencyMs}:${m.matched}:${m.matchedKeywords.length}:${m.replyError || ''}`
       ).join(',');
+    }
+
+    function renderOrders(force = false) {
+      updateStatusIndicators();
+      const items = currentMessages.filter(isOrderVisibleInFilter);
+      const online = currentBots.filter((b) => b.status === 'online').length;
+      const sig = computeOrdersRenderSig(items, online);
       if (!force && sig === lastOrdersRenderSig) return;
       lastOrdersRenderSig = sig;
 
@@ -1337,45 +1385,71 @@
         return;
       }
 
-      const html = items.map((m) => {
-        const rowClass = m.status === 'accepted'
-          ? 'order-row accepted'
-          : m.status === 'failed'
-            ? 'order-row failed'
-            : m.matched
-              ? 'order-row matched'
-              : 'order-row';
+      views.orders.innerHTML = items.map(renderOrderRowHtml).join('');
+    }
 
-        let actionHtml;
-        if (m.status === 'accepted') {
-          const latency = m.replyLatencyMs !== null ? `${m.replyLatencyMs}ms` : 'OK';
-          const modeTxt = m.replyMode === 'auto' ? 'Tự động nhận' : 'Nhận thủ công';
-          const localTxt = m.replyLocalMs !== null ? ` · Xử lý máy: ${m.replyLocalMs}ms` : '';
-          const sockTxt = m.replyReusedSocket === true ? ' · Socket nóng' : m.replyReusedSocket === false ? ' · Socket mới' : '';
-          const title = `${modeTxt}${localTxt} · Tổng Zalo: ${latency}${sockTxt}`;
-          actionHtml = `<span class="accepted-pill" title="${escapeHtml(title)}">✓ ${latency}</span>`;
-        } else if (m.status === 'accepting') {
-          actionHtml = `<button type="button" class="accept-btn" disabled>Đang gửi…</button>`;
-        } else {
-          actionHtml = `<button type="button" class="accept-btn" data-accept="${m.id}">⚡ Nhận</button>`;
+    function applyMessageAdd(msg) {
+      if (!msg || !msg.id) return;
+      const existingIdx = currentMessages.findIndex((item) => item.id === msg.id);
+      if (existingIdx !== -1) {
+        applyMessageUpdate(msg);
+        return;
+      }
+      currentMessages.unshift(msg);
+      if (currentMessages.length > 200) {
+        currentMessages.length = 200;
+      }
+      updateStatusIndicators();
+      if (activeTab !== 'orders') return;
+      if (!isOrderVisibleInFilter(msg)) return;
+
+      const empty = views.orders.querySelector('.empty-state');
+      if (empty) {
+        views.orders.innerHTML = renderOrderRowHtml(msg);
+      } else {
+        views.orders.insertAdjacentHTML('afterbegin', renderOrderRowHtml(msg));
+        while (views.orders.children.length > 200) {
+          views.orders.lastElementChild?.remove();
         }
+      }
+      const online = currentBots.filter((b) => b.status === 'online').length;
+      lastOrdersRenderSig = computeOrdersRenderSig(currentMessages.filter(isOrderVisibleInFilter), online);
+    }
 
-        return `
-          <article class="${rowClass}" data-msg-id="${m.id}">
-            <div class="order-body">
-              <div class="order-meta">
-                <span class="group-tag" title="${escapeHtml(m.groupName)}">${escapeHtml(m.groupName)}</span>
-                <span class="sender-name">${escapeHtml(m.senderName)}</span>
-                <span class="msg-time" data-ts="${m.receivedAt}">· ${shortAge(m.receivedAt)}</span>
-              </div>
-              <div class="order-text">${highlightContent(m.content, m.matchedKeywords)}</div>
-              ${m.status === 'failed' && m.replyError ? `<div class="order-err">${escapeHtml(m.replyError)}</div>` : ''}
-            </div>
-            <div class="order-action">${actionHtml}</div>
-          </article>
-        `;
-      }).join('');
-      views.orders.innerHTML = html;
+    function applyMessageUpdate(msg) {
+      if (!msg || !msg.id) return;
+      const idx = currentMessages.findIndex((item) => item.id === msg.id);
+      if (idx === -1) {
+        applyMessageAdd(msg);
+        return;
+      }
+      currentMessages[idx] = msg;
+      updateStatusIndicators();
+      if (activeTab !== 'orders') return;
+
+      const visible = isOrderVisibleInFilter(msg);
+      const selector = `article.order-row[data-msg-id="${CSS.escape(msg.id)}"]`;
+      const existingEl = views.orders.querySelector(selector);
+
+      if (visible && existingEl) {
+        existingEl.outerHTML = renderOrderRowHtml(msg);
+        const online = currentBots.filter((b) => b.status === 'online').length;
+        lastOrdersRenderSig = computeOrdersRenderSig(currentMessages.filter(isOrderVisibleInFilter), online);
+        return;
+      }
+      if (!visible && existingEl) {
+        existingEl.remove();
+        if (views.orders.children.length === 0) {
+          renderOrders(true);
+        } else {
+          const online = currentBots.filter((b) => b.status === 'online').length;
+          lastOrdersRenderSig = computeOrdersRenderSig(currentMessages.filter(isOrderVisibleInFilter), online);
+        }
+        return;
+      }
+      if (visible && !existingEl) {
+        renderOrders(true);
+      }
     }
 
     async function triggerAccept(btn) {
@@ -1802,6 +1876,18 @@
           currentMessages = JSON.parse(event.data).messages || [];
           if (activeTab === 'orders') renderOrders();
           else updateStatusIndicators();
+        } catch { /* ignore */ }
+      });
+      es.addEventListener('msg_add', (event) => {
+        try {
+          const msg = JSON.parse(event.data).message;
+          if (msg) applyMessageAdd(msg);
+        } catch { /* ignore */ }
+      });
+      es.addEventListener('msg_update', (event) => {
+        try {
+          const msg = JSON.parse(event.data).message;
+          if (msg) applyMessageUpdate(msg);
         } catch { /* ignore */ }
       });
       es.addEventListener('error', async () => {

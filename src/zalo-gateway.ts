@@ -1,6 +1,7 @@
 import { LoginQRCallbackEventType, ThreadType, Zalo } from 'zca-js';
 import type { API, Credentials, Message } from 'zca-js';
 import { FastGroupSender } from './fast-transport.js';
+import { FastZaloListener } from './fast-ws-listener.js';
 import type {
   IncomingMessage,
   LoginCallbacks,
@@ -48,6 +49,7 @@ class ZcaLiveSession implements ZaloLiveSession {
   readonly accountId: string;
   readonly displayName: string;
   private readonly fastSender: FastGroupSender | null;
+  private readonly fastListener: FastZaloListener | null;
   private stopped = false;
 
   constructor(
@@ -59,11 +61,24 @@ class ZcaLiveSession implements ZaloLiveSession {
     this.accountId = String(api.getOwnId());
     this.displayName = displayName.trim() || 'Tài khoản Zalo';
     this.fastSender = FastGroupSender.tryCreate(api);
+    this.fastListener = FastZaloListener.tryCreate(api);
     // Prevent unhandled EventEmitter 'error' crashes during teardown.
     this.api.listener.on('error', () => undefined);
   }
 
   on(events: SessionEvents): void {
+    if (this.fastListener) {
+      this.fastListener.on({
+        connected: () => {
+          this.fastSender?.startWarmup();
+          events.connected();
+        },
+        closed: (code) => events.closed(code),
+        error: (error) => events.error(error),
+        message: (message) => events.message(message),
+      });
+      return;
+    }
     this.api.listener.on('connected', () => {
       this.fastSender?.startWarmup();
       events.connected();
@@ -76,6 +91,10 @@ class ZcaLiveSession implements ZaloLiveSession {
   start(): void {
     if (this.stopped) return;
     this.fastSender?.startWarmup();
+    if (this.fastListener) {
+      this.fastListener.start();
+      return;
+    }
     this.api.listener.start({ retryOnClose: false });
   }
 
@@ -83,6 +102,7 @@ class ZcaLiveSession implements ZaloLiveSession {
     if (this.stopped) return;
     this.stopped = true;
     this.fastSender?.stop();
+    this.fastListener?.stop();
     this.abortRequests();
     try {
       this.api.listener.stop();
@@ -146,7 +166,7 @@ class ZcaLiveSession implements ZaloLiveSession {
     // Use direct hot-socket native-AES fast path for group replies.
     if (target.isGroup && this.fastSender) {
       const fast = await this.fastSender.sendGroupReply(target, cleanText, quoteAndMention);
-      return { msgId: fast.msgId, reusedSocket: fast.reusedSocket };
+      return { msgId: fast.msgId, reusedSocket: fast.reusedSocket, protocol: fast.protocol };
     }
     const threadType = target.isGroup ? ThreadType.Group : ThreadType.User;
     let payload: Parameters<API['sendMessage']>[0];

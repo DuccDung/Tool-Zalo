@@ -22,6 +22,7 @@ export interface BotPoolOptions {
 
 export class BotPool {
   private readonly bots = new Map<string, BotInstance>();
+  private readonly managedAccountIds = new Set<string>();
   private readonly listeners = new Set<(snapshots: BotSnapshot[]) => void>();
   private readonly store: SessionStore;
   private readonly gateway: ZaloGateway;
@@ -38,6 +39,16 @@ export class BotPool {
 
     for (const record of this.store.loadBots()) {
       this.bots.set(record.id, this.createInstance(record));
+    }
+    this.rebuildManagedAccounts();
+  }
+
+  private rebuildManagedAccounts(): void {
+    this.managedAccountIds.clear();
+    for (const bot of this.bots.values()) {
+      if (bot.accountId) {
+        this.managedAccountIds.add(bot.accountId);
+      }
     }
   }
 
@@ -64,6 +75,7 @@ export class BotPool {
   }
 
   private persistMeta(): void {
+    this.rebuildManagedAccounts();
     const records = [...this.bots.values()].map((bot) => bot.toRecord());
     this.store.saveBots(records);
   }
@@ -92,10 +104,7 @@ export class BotPool {
   }
 
   isManagedAccount(accountId: string): boolean {
-    for (const bot of this.bots.values()) {
-      if (bot.accountId === accountId) return true;
-    }
-    return false;
+    return this.managedAccountIds.has(accountId);
   }
 
   getLiveSession(botId: string): ZaloLiveSession | null {

@@ -5,7 +5,7 @@ import { AuthError, AuthStore } from './auth-store.js';
 import { BotPool, PoolError } from './bot-pool.js';
 import { FilterError, FilterStore } from './filter-store.js';
 import { MessageHub } from './message-hub.js';
-import type { BotSnapshot, FeedMessage, FilterSettings } from './types.js';
+import type { BotSnapshot, FilterSettings, MessageHubEvent } from './types.js';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const MAX_BODY_BYTES = 32_768;
@@ -253,8 +253,16 @@ export function createLocalServer(
     }
   };
 
-  const broadcastMessages = (ownerId: string, list: FeedMessage[]) => {
-    pushToUser(ownerId, 'messages', { messages: list });
+  const broadcastMessages = (ownerId: string, event: MessageHubEvent) => {
+    if (event.type === 'reset') {
+      pushToUser(ownerId, 'messages', { messages: event.messages });
+      return;
+    }
+    if (event.type === 'add') {
+      pushToUser(ownerId, 'msg_add', { message: event.message });
+      return;
+    }
+    pushToUser(ownerId, 'msg_update', { message: event.message });
   };
 
   const unsubBots = pool.subscribe(broadcastBots);
@@ -523,6 +531,8 @@ export function createLocalServer(
     }
   });
 
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   server.on('connection', (socket) => {
     socket.setNoDelay(true);
   });

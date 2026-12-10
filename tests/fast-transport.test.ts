@@ -1,14 +1,108 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createSecureServer as createH2SecureServer, type Http2Session } from 'node:http2';
+import { createServer as createHttpsServer } from 'node:https';
+import type { AddressInfo } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
-import { FastGroupSender, fastDecodeAes, fastEncodeAes } from '../src/fast-transport.js';
+import {
+  FastGroupSender,
+  clearDnsCache,
+  fastDecodeAes,
+  fastEncodeAes,
+  probeBestIpv4,
+} from '../src/fast-transport.js';
+import type { ReplyTarget } from '../src/types.js';
 
 // Load zca-js internal encodeAES / decodeAES directly to guarantee byte-for-byte parity.
 const zcaUtils = (await import('../node_modules/zca-js/dist/utils.js')) as {
   encodeAES: (secretKey: string, data: string) => string | null;
   decodeAES: (secretKey: string, data: string) => string | null;
 };
+
+function derLen(len: number): Buffer {
+  if (len < 128) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+function derTag(tag: number, buf: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(buf.length), buf]);
+}
+function derSeq(...items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+function derSet(...items: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(items));
+}
+function derInt(buf: Buffer): Buffer {
+  const b = (buf[0]! & 0x80) !== 0 ? Buffer.concat([Buffer.from([0]), buf]) : buf;
+  return derTag(0x02, b);
+}
+function derBitStr(buf: Buffer): Buffer {
+  return derTag(0x03, Buffer.concat([Buffer.from([0]), buf]));
+}
+function derOid(bytes: number[]): Buffer {
+  return derTag(0x06, Buffer.from(bytes));
+}
+function derUtcTime(date: Date): Buffer {
+  const s = date.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z';
+  return derTag(0x17, Buffer.from(s, 'ascii'));
+}
+
+function makeSelfSignedCert(): { cert: string; key: string } {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const sigAlg = derSeq(derOid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+  const cn = derSeq(derSet(derSeq(derOid([0x55, 0x04, 0x03]), derTag(0x0c, Buffer.from('127.0.0.1')))));
+  const validity = derSeq(
+    derUtcTime(new Date(Date.now() - 60_000)),
+    derUtcTime(new Date(Date.now() + 86_400_000)),
+  );
+  const tbs = derSeq(derInt(Buffer.from([1])), sigAlg, cn, validity, cn, spki);
+  const sig = createSign('sha256').update(tbs).sign(privateKey);
+  const certDer = derSeq(tbs, sigAlg, derBitStr(sig));
+  const b64 = certDer.toString('base64').match(/.{1,64}/g)!.join('\n');
+  return {
+    cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+  };
+}
+
+function makeTarget(threadId = '7283910482910482'): ReplyTarget {
+  return {
+    threadId,
+    isGroup: true,
+    senderId: '123456',
+    senderName: 'Trần Hùng',
+    quote: {
+      content: '1 khách đi Bắc Giang',
+      msgType: 'webchat',
+      propertyExt: undefined,
+      uidFrom: '123456',
+      msgId: '999',
+      cliMsgId: 'cli-999',
+      ts: String(Date.now()),
+      ttl: 0,
+    },
+  };
+}
+
+function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const end = Date.now() + timeoutMs;
+    const tick = () => {
+      if (predicate()) return resolve();
+      if (Date.now() >= end) return reject(new Error('Timed out waiting for condition'));
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
 
 describe('FastGroupSender native AES parity & speed', () => {
   for (const keyBytes of [16, 24, 32] as const) {
@@ -34,7 +128,7 @@ describe('FastGroupSender native AES parity & speed', () => {
 
   it('encrypts + decrypts in well under 1ms per message using native OpenSSL', () => {
     const keyBuf = randomBytes(32);
-    const payload = JSON.stringify({ grid: '12345', message: '@Khách Em nhận ạ!', ttl: 0 });
+    const payload = JSON.stringify({ grid: '12345', message: 'ok', ttl: 0 });
 
     const start = performance.now();
     for (let i = 0; i < 500; i++) {
@@ -50,5 +144,138 @@ describe('FastGroupSender native AES parity & speed', () => {
   it('returns null safely when API lacks live Zalo context', () => {
     const fakeApi = { getContext: () => ({}) } as never;
     assert.equal(FastGroupSender.tryCreate(fakeApi), null);
+  });
+
+  it('multiplexes concurrent "ok" sends over 1 hot HTTP/2 session and rotates cleanly on GOAWAY', async () => {
+    const { cert, key } = makeSelfSignedCert();
+    const keyBuf = randomBytes(32);
+    const receivedPayloads: Array<{ message: string; grid: string }> = [];
+    const sessions = new Set<Http2Session>();
+    let nextId = 1;
+
+    const srv = createH2SecureServer({ cert, key });
+    srv.on('session', (sess) => {
+      sessions.add(sess);
+    });
+    srv.on('stream', (stream, headers) => {
+      assert.equal(headers[':method'], 'POST');
+      assert.equal(headers[':path'], '/api/group/sendmsg?nretry=0&zpw_ver=649&zpw_type=30');
+      const chunks: Buffer[] = [];
+      stream.on('data', (c: Buffer) => chunks.push(c));
+      stream.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const encParam = new URLSearchParams(body).get('params')!;
+        const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as { message: string; grid: string };
+        receivedPayloads.push(decoded);
+
+        const inner = fastEncodeAes(
+          keyBuf,
+          JSON.stringify({ error_code: 0, data: { msgId: `h2-msg-${nextId++}` } }),
+        );
+        stream.respond({ ':status': 200, 'content-type': 'application/json' });
+        stream.end(JSON.stringify({ error_code: 0, data: inner }));
+      });
+    });
+
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const port = (srv.address() as AddressInfo).port;
+    const sender = FastGroupSender.createForConfig({
+      hostname: '127.0.0.1',
+      port,
+      origin: `https://127.0.0.1:${port}`,
+      quotePath: '/api/group/quote?nretry=0&zpw_ver=649&zpw_type=30',
+      sendMsgPath: '/api/group/sendmsg?nretry=0&zpw_ver=649&zpw_type=30',
+      keyBuf,
+      userAgent: 'TestUA',
+      cookieHeader: 'zpsid=test; zpw_sek=abc',
+      tlsOptions: { ca: cert, rejectUnauthorized: false },
+      h2PingIntervalMs: 60_000,
+    });
+
+    try {
+      sender.startWarmup();
+      await waitFor(() => sender.isHttp2Ready());
+
+      // Fire 3 concurrent orders simultaneously over the SAME hot HTTP/2 session.
+      const [r1, r2, r3] = await Promise.all([
+        sender.sendGroupReply(makeTarget('1001'), 'ok', false),
+        sender.sendGroupReply(makeTarget('1002'), 'ok', false),
+        sender.sendGroupReply(makeTarget('1003'), 'ok', false),
+      ]);
+      assert.equal(r1.protocol, 'h2');
+      assert.equal(r1.reusedSocket, true);
+      assert.equal(r2.protocol, 'h2');
+      assert.equal(r3.protocol, 'h2');
+      assert.equal(sessions.size, 1);
+      assert.equal(receivedPayloads.length, 3);
+      assert.equal(receivedPayloads.every((p) => p.message === 'ok'), true);
+
+      // Trigger server GOAWAY -> sender rotates seamlessly to a brand-new H2 session.
+      const [firstSession] = [...sessions];
+      firstSession!.goaway(0);
+      await waitFor(() => sessions.size >= 2 && sender.isHttp2Ready());
+
+      const r4 = await sender.sendGroupReply(makeTarget('1004'), 'ok', false);
+      assert.equal(r4.protocol, 'h2');
+      assert.equal(r4.reusedSocket, true);
+      assert.equal(receivedPayloads.length, 4);
+    } finally {
+      sender.stop();
+      for (const s of sessions) s.destroy();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it('automatically falls back to HTTP/1.1 when endpoint does not support HTTP/2', async () => {
+    const { cert, key } = makeSelfSignedCert();
+    const keyBuf = randomBytes(32);
+
+    const srv = createHttpsServer({ cert, key }, (req, res) => {
+      if (req.method === 'GET' && req.url === '/') {
+        res.writeHead(404, { Connection: 'keep-alive' });
+        res.end('ok');
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const encParam = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('params')!;
+        const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as { message: string };
+        assert.equal(decoded.message, 'ok');
+        const inner = fastEncodeAes(keyBuf, JSON.stringify({ error_code: 0, data: { msgId: 'h1-msg-1' } }));
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'keep-alive' });
+        res.end(JSON.stringify({ error_code: 0, data: inner }));
+      });
+    });
+
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const port = (srv.address() as AddressInfo).port;
+    const sender = FastGroupSender.createForConfig({
+      hostname: '127.0.0.1',
+      port,
+      origin: `https://127.0.0.1:${port}`,
+      quotePath: '/api/group/quote?nretry=0',
+      sendMsgPath: '/api/group/sendmsg?nretry=0',
+      keyBuf,
+      userAgent: 'TestUA',
+      cookieHeader: 'zpsid=test',
+      tlsOptions: { ca: cert, rejectUnauthorized: false },
+    });
+
+    try {
+      const receipt = await sender.sendGroupReply(makeTarget('2001'), 'ok', false);
+      assert.equal(receipt.protocol, 'h1');
+      assert.equal(receipt.msgId, 'h1-msg-1');
+    } finally {
+      sender.stop();
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it('resolves loopback cleanly in probeBestIpv4 without stalling', async () => {
+    clearDnsCache();
+    assert.equal(await probeBestIpv4('127.0.0.1', 443), '127.0.0.1');
+    assert.equal(await probeBestIpv4('localhost', 443), '127.0.0.1');
   });
 });

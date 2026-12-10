@@ -20,6 +20,12 @@ npm prune --omit=dev
 chown -R toolzalo:toolzalo "${APP_DIR}/data"
 chmod 700 "${APP_DIR}/data"
 
+install -m 644 "${APP_DIR}/deploy/99-tool-zalo-lowlatency.conf" /etc/sysctl.d/99-tool-zalo-lowlatency.conf
+if modprobe tcp_bbr >/dev/null 2>&1 && grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  printf '\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' >> /etc/sysctl.d/99-tool-zalo-lowlatency.conf
+fi
+sysctl --system >/dev/null 2>&1 || true
+
 cp "${APP_DIR}/deploy/tool-zalo.service" /etc/systemd/system/tool-zalo.service
 systemctl daemon-reload
 systemctl restart tool-zalo

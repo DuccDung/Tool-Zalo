@@ -16,10 +16,12 @@
     "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
+    "ws": "^8.18.0",
     "zca-js": "2.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   }

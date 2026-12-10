@@ -134,4 +134,21 @@ describe('SessionStore', () => {
     store.deleteSession(botId);
     assert.equal(store.hasSession(botId), false);
   });
+
+  it('serializes concurrent saveSessionAsync calls cleanly without corruption', async () => {
+    const dir = createTempDir();
+    const store = new SessionStore(dir);
+    const botId = randomUUID();
+
+    await Promise.all([
+      store.saveSessionAsync(botId, makeSession('777001', 'Version 1')),
+      store.saveSessionAsync(botId, makeSession('777001', 'Version 2')),
+      store.saveSessionAsync(botId, makeSession('777001', 'Version 3')),
+      store.saveSessionAsync(botId, makeSession('777001', 'Version 4')),
+      store.saveSessionAsync(botId, makeSession('777001', 'Version 5')),
+    ]);
+
+    const restored = store.readSession(botId, '777001');
+    assert.equal(restored.displayName, 'Version 5');
+  });
 });
