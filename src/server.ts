@@ -11,6 +11,18 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const MAX_BODY_BYTES = 32_768;
 const COOKIE_NAME = 'tool_zalo_sid';
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60; // 30 days
+const DEFAULT_AUTH_RATE_LIMIT_MAX = 20;
+const DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+
+export interface ServerOptions {
+  allowRemote?: boolean;
+  allowedHosts?: string[];
+  trustProxy?: boolean;
+  cookieSecure?: 'auto' | 'true' | 'false';
+  allowRegister?: boolean;
+  authRateLimitMax?: number;
+  authRateLimitWindowMs?: number;
+}
 
 function sendJson(
   res: ServerResponse,
@@ -24,6 +36,7 @@ function sendJson(
     'Content-Length': payload.length,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
     ...extraHeaders,
   });
@@ -44,12 +57,67 @@ function readSessionToken(req: IncomingMessage): string | undefined {
   return undefined;
 }
 
-function buildCookie(token: string): string {
-  return `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}`;
+function buildCookie(token: string, secure: boolean): string {
+  return `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure ? '; Secure' : ''}`;
 }
 
-function clearCookie(): string {
-  return `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+function clearCookie(secure: boolean): string {
+  return `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? '; Secure' : ''}`;
+}
+
+function normalizeHostEntry(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function parseRequestHostname(req: IncomingMessage): string | null {
+  const hostHeader = req.headers.host;
+  if (!hostHeader) return null;
+  try {
+    const url = new URL(`http://${hostHeader}`);
+    if (url.username || url.password || !url.hostname) return null;
+    return url.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isSecureRequest(req: IncomingMessage, trustProxy: boolean): boolean {
+  if ((req.socket as { encrypted?: boolean }).encrypted === true) return true;
+  if (!trustProxy) return false;
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const first = (Array.isArray(protoHeader) ? protoHeader[0] : protoHeader)?.split(',')[0]?.trim().toLowerCase();
+  return first === 'https';
+}
+
+function shouldUseSecureCookie(
+  req: IncomingMessage,
+  mode: 'auto' | 'true' | 'false',
+  trustProxy: boolean,
+): boolean {
+  if (mode === 'true') return true;
+  if (mode === 'false') return false;
+  return isSecureRequest(req, trustProxy);
+}
+
+function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = req.headers['x-forwarded-for'];
+    const forwarded = (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim();
+    if (forwarded) return forwarded;
+    const xri = req.headers['x-real-ip'];
+    const realIp = (Array.isArray(xri) ? xri[0] : xri)?.trim();
+    if (realIp) return realIp;
+  }
+  return req.socket.remoteAddress || 'unknown';
 }
 
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -85,19 +153,6 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-function isLocalRequest(req: IncomingMessage): boolean {
-  const hostHeader = req.headers.host;
-  if (!hostHeader) return false;
-  try {
-    const url = new URL(`http://${hostHeader}`);
-    if (!LOCAL_HOSTS.has(url.hostname) || url.username || url.password) return false;
-  } catch {
-    return false;
-  }
-  if (req.headers['sec-fetch-site'] === 'cross-site') return false;
-  return true;
-}
-
 export interface LocalServer {
   server: Server;
   listen: (host: string, port: number) => Promise<{ host: string; port: number }>;
@@ -115,7 +170,51 @@ export function createLocalServer(
   auth: AuthStore,
   filters: FilterStore,
   messages: MessageHub,
+  options: ServerOptions = {},
 ): LocalServer {
+  const allowRemote = options.allowRemote === true;
+  const trustProxy = options.trustProxy === true;
+  const cookieSecureMode = options.cookieSecure ?? 'auto';
+  const allowRegister = options.allowRegister ?? true;
+  const authRateLimitMax = options.authRateLimitMax ?? DEFAULT_AUTH_RATE_LIMIT_MAX;
+  const authRateLimitWindowMs = options.authRateLimitWindowMs ?? DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS;
+  const allowedHostSet = new Set<string>();
+  for (const entry of options.allowedHosts ?? []) {
+    const normalized = normalizeHostEntry(entry);
+    if (normalized) allowedHostSet.add(normalized);
+  }
+  const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  const isAllowedHost = (req: IncomingMessage): boolean => {
+    const hostname = parseRequestHostname(req);
+    if (!hostname) return false;
+    if (allowedHostSet.size > 0) {
+      return LOCAL_HOSTS.has(hostname) || allowedHostSet.has(hostname);
+    }
+    if (allowRemote) return true;
+    return LOCAL_HOSTS.has(hostname);
+  };
+
+  const checkAuthRateLimit = (req: IncomingMessage): number | null => {
+    const now = Date.now();
+    if (authAttempts.size > 256) {
+      for (const [key, item] of authAttempts) {
+        if (item.resetAt <= now) authAttempts.delete(key);
+      }
+    }
+    const ip = getClientIp(req, trustProxy);
+    const existing = authAttempts.get(ip);
+    if (!existing || existing.resetAt <= now) {
+      authAttempts.set(ip, { count: 1, resetAt: now + authRateLimitWindowMs });
+      return null;
+    }
+    if (existing.count >= authRateLimitMax) {
+      return Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    }
+    existing.count += 1;
+    return null;
+  };
+
   const htmlPath = fileURLToPath(new URL('../public/index.html', import.meta.url));
   const indexHtml = readFileSync(htmlPath);
   const sseClients = new Map<ServerResponse, SseClient>();
@@ -174,8 +273,12 @@ export function createLocalServer(
 
   const server = createServer(async (req, res) => {
     try {
-      if (!isLocalRequest(req)) {
-        sendJson(res, 403, { error: 'Chỉ cho phép truy cập cục bộ (localhost / 127.0.0.1).' });
+      if (!isAllowedHost(req)) {
+        const msg =
+          allowRemote || allowedHostSet.size > 0
+            ? 'Tên miền hoặc địa chỉ truy cập không được phép.'
+            : 'Chỉ cho phép truy cập cục bộ (localhost / 127.0.0.1).';
+        sendJson(res, 403, { error: msg });
         return;
       }
 
@@ -183,12 +286,22 @@ export function createLocalServer(
       const url = new URL(req.url || '/', `http://${req.headers.host}`);
       const path = url.pathname;
 
+      const isCrossSite = req.headers['sec-fetch-site'] === 'cross-site';
+      const isSafePageNav = (method === 'GET' || method === 'HEAD') && (path === '/' || path === '/health');
+      if (isCrossSite && !isSafePageNav) {
+        sendJson(res, 403, { error: 'Yêu cầu từ nguồn bên ngoài không được phép.' });
+        return;
+      }
+
+      const secureCookie = shouldUseSecureCookie(req, cookieSecureMode, trustProxy);
+
       if (method === 'GET' && path === '/') {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Length': indexHtml.length,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
           'Referrer-Policy': 'no-referrer',
         });
         res.end(indexHtml);
@@ -208,11 +321,25 @@ export function createLocalServer(
       // --- Public Auth APIs (no OTP) ---
       if (method === 'GET' && path === '/api/auth/me') {
         const user = auth.authenticate(readSessionToken(req));
-        sendJson(res, 200, { user });
+        sendJson(res, 200, { user, allowRegister });
         return;
       }
 
       if (method === 'POST' && path === '/api/auth/register') {
+        if (!allowRegister) {
+          sendJson(res, 403, { error: 'Đăng ký tài khoản mới đang tạm khóa.' });
+          return;
+        }
+        const retryAfter = checkAuthRateLimit(req);
+        if (retryAfter !== null) {
+          sendJson(
+            res,
+            429,
+            { error: 'Thao tác quá nhanh. Vui lòng thử lại sau ít phút.' },
+            { 'Retry-After': String(retryAfter) },
+          );
+          return;
+        }
         const body = await readJsonBody(req);
         const { user, token, isFirstUser } = auth.register({
           phone: body.phone,
@@ -222,23 +349,33 @@ export function createLocalServer(
         if (isFirstUser) {
           pool.claimUnownedBots(user.id);
         }
-        sendJson(res, 201, { user }, { 'Set-Cookie': buildCookie(token) });
+        sendJson(res, 201, { user }, { 'Set-Cookie': buildCookie(token, secureCookie) });
         return;
       }
 
       if (method === 'POST' && path === '/api/auth/login') {
+        const retryAfter = checkAuthRateLimit(req);
+        if (retryAfter !== null) {
+          sendJson(
+            res,
+            429,
+            { error: 'Thử đăng nhập quá nhiều lần. Vui lòng đợi ít phút.' },
+            { 'Retry-After': String(retryAfter) },
+          );
+          return;
+        }
         const body = await readJsonBody(req);
         const { user, token } = auth.login({
           phone: body.phone,
           password: body.password,
         });
-        sendJson(res, 200, { user }, { 'Set-Cookie': buildCookie(token) });
+        sendJson(res, 200, { user }, { 'Set-Cookie': buildCookie(token, secureCookie) });
         return;
       }
 
       if (method === 'POST' && path === '/api/auth/logout') {
         auth.logout(readSessionToken(req));
-        sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie() });
+        sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie(secureCookie) });
         return;
       }
 
@@ -252,8 +389,9 @@ export function createLocalServer(
       if (method === 'GET' && path === '/api/events') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'no-cache, no-store, no-transform',
           Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
           'X-Content-Type-Options': 'nosniff',
         });
         const initialBots = JSON.stringify({ bots: pool.list(user.id) });
@@ -381,7 +519,7 @@ export function createLocalServer(
         sendJson(res, error.status, { error: error.message });
         return;
       }
-      sendJson(res, 500, { error: 'Lỗi xử lý yêu cầu cục bộ.' });
+      sendJson(res, 500, { error: 'Lỗi xử lý yêu cầu.' });
     }
   });
 

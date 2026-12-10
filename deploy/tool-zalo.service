@@ -1,0 +1,25 @@
+[Unit]
+Description=Tool-Zalo Ultra-Fast Zalo Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=toolzalo
+Group=toolzalo
+WorkingDirectory=/opt/tool-zalo
+EnvironmentFile=-/opt/tool-zalo/.env
+ExecStart=/usr/bin/node /opt/tool-zalo/dist/index.js
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tool-zalo
+
+[Install]
+WantedBy=multi-user.target

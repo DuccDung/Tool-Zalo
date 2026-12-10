@@ -19,6 +19,16 @@ npm start
 
 Mở trình duyệt tại `http://127.0.0.1:3000` (hoặc đổi cổng bằng biến `PORT`, ví dụ `$env:PORT='3001'; npm start`).
 
+## Triển khai trên VPS AlmaLinux 9 (Node.js 22 + systemd)
+
+```bash
+dnf install -y git && git clone https://github.com/DuccDung/Tool-Zalo.git /opt/tool-zalo && bash /opt/tool-zalo/deploy/install-almalinux.sh
+```
+
+- File cấu hình môi trường: `/opt/tool-zalo/.env` (tham khảo `.env.example`).
+- Cập nhật code mới: `bash /opt/tool-zalo/deploy/update.sh`.
+- Xem log: `journalctl -u tool-zalo -f`.
+
 ## Kiểm thử
 
 ```powershell

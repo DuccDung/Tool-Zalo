@@ -734,9 +734,9 @@
     <div class="auth-card">
       <div class="auth-brand">
         <h1>Tool-Zalo</h1>
-        <p>Đăng nhập hoặc tạo tài khoản để nhận đơn & quản lý bot</p>
+        <p id="authSubtitle">Đăng nhập hoặc tạo tài khoản để nhận đơn & quản lý bot</p>
       </div>
-      <div class="auth-tabs" role="tablist">
+      <div id="authTabs" class="auth-tabs" role="tablist">
         <button id="tabLogin" type="button" class="auth-tab active">Đăng nhập</button>
         <button id="tabRegister" type="button" class="auth-tab">Đăng ký</button>
       </div>
@@ -964,6 +964,8 @@
   <script>
     const authView = document.getElementById('authView');
     const appView = document.getElementById('appView');
+    const authSubtitle = document.getElementById('authSubtitle');
+    const authTabs = document.getElementById('authTabs');
     const tabLogin = document.getElementById('tabLogin');
     const tabRegister = document.getElementById('tabRegister');
     const loginForm = document.getElementById('loginForm');
@@ -1036,6 +1038,7 @@
     const ACTIVE_BOT_STATUSES = new Set(['online', 'qr', 'scanned', 'starting', 'restoring', 'connecting', 'reconnecting']);
 
     let currentUser = null;
+    let allowRegister = true;
     let activeTab = 'orders';
     let feedFilter = 'matched';
     let sseConnected = false;
@@ -1087,9 +1090,17 @@
       authError.classList.add('show');
     }
 
+    function applyRegisterVisibility() {
+      authTabs.classList.toggle('hidden', !allowRegister);
+      authSubtitle.textContent = allowRegister
+        ? 'Đăng nhập hoặc tạo tài khoản để nhận đơn & quản lý bot'
+        : 'Đăng nhập để nhận đơn & quản lý bot';
+      if (!allowRegister) switchAuthTab('login');
+    }
+
     function switchAuthTab(mode) {
       showAuthError('');
-      const isLogin = mode === 'login';
+      const isLogin = !allowRegister || mode === 'login';
       tabLogin.classList.toggle('active', isLogin);
       tabRegister.classList.toggle('active', !isLogin);
       loginForm.classList.toggle('hidden', !isLogin);
@@ -1814,6 +1825,10 @@
     async function bootstrap() {
       try {
         const data = await api('/api/auth/me', 'GET');
+        if (typeof data.allowRegister === 'boolean') {
+          allowRegister = data.allowRegister;
+          applyRegisterVisibility();
+        }
         if (data.user) enterAppView(data.user);
         else enterAuthView();
       } catch {

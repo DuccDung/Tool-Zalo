@@ -1,0 +1,12 @@
+# Mau cau hinh Caddy khi sau nay ban gan ten mien + HTTPS tu dong.
+# Khi dung Caddy, sua trong /opt/tool-zalo/.env:
+#   HOST=127.0.0.1
+#   TRUST_PROXY=true
+#   ALLOWED_HOSTS=zalo.tenmiencuaban.com
+#   COOKIE_SECURE=auto
+
+zalo.tenmiencuaban.com {
+    reverse_proxy 127.0.0.1:3000 {
+        flush_interval -1
+    }
+}
