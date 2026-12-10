@@ -36,7 +36,7 @@ class MockLiveSession implements ZaloLiveSession {
   readonly accountId: string;
   readonly displayName: string;
   private events?: SessionEvents;
-  replied: Array<{ target: ReplyTarget; text: string; quoteAndMention: boolean }> = [];
+  replied: Array<{ target: ReplyTarget; text: string; quote: boolean; mention: boolean }> = [];
   failNextReply = false;
 
   constructor(
@@ -72,12 +72,12 @@ class MockLiveSession implements ZaloLiveSession {
     return 'sent-text-1';
   }
 
-  async replyMessage(target: ReplyTarget, text: string, quoteAndMention: boolean) {
+  async replyMessage(target: ReplyTarget, text: string, quote = true, mention = false) {
     if (this.failNextReply) {
       this.failNextReply = false;
       throw new Error('Zalo timeout');
     }
-    this.replied.push({ target, text, quoteAndMention });
+    this.replied.push({ target, text, quote, mention });
     return { msgId: `reply-${this.replied.length}`, reusedSocket: true, protocol: 'h2' as const };
   }
 
@@ -332,7 +332,7 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
         404,
       );
 
-      // User A taps Accept -> replies once with Quote + @tag and records latency.
+      // User A taps Accept -> replies once quoting the order message WITHOUT @mention and records latency.
       const accRes = await fetch(`${base}/api/messages/${listA.messages[0]!.id}/accept`, {
         method: 'POST',
         headers: { Cookie: cookieA },
@@ -346,7 +346,9 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(accepted.replyLatencyMs >= 1, true);
       assert.equal(s1.replied.length, 1);
       assert.equal(s1.replied[0]!.text, 'Em nhận ạ!');
-      assert.equal(s1.replied[0]!.quoteAndMention, false);
+      assert.equal(s1.replied[0]!.quote, true);
+      assert.equal(s1.replied[0]!.mention, false);
+      assert.equal(s1.replied[0]!.target.quote.msgId, 'msg-100');
 
       // Second tap on same accepted order is idempotent (no duplicate Zalo message!).
       await fetch(`${base}/api/messages/${listA.messages[0]!.id}/accept`, {
@@ -364,6 +366,9 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
 
       s1.emitGroupText('1001', 'msg-200', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 450k');
       await waitFor(() => s1.replied.length === 2);
+      assert.equal(s1.replied[1]!.quote, true);
+      assert.equal(s1.replied[1]!.mention, false);
+      assert.equal(s1.replied[1]!.target.quote.msgId, 'msg-200');
       const listAfterAuto = (await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json()) as {
         messages: Array<{ msgId: string; status: string; replyMode: string }>;
       };

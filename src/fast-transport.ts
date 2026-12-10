@@ -905,29 +905,32 @@ export class FastGroupSender {
     });
   }
 
-  sendGroupReply(target: ReplyTarget, text: string, quoteAndMention: boolean): Promise<FastSendResult> {
+  sendGroupReply(target: ReplyTarget, text: string, quote = true, mention = false): Promise<FastSendResult> {
     const cleanText = text.trim();
     if (!cleanText) {
       return Promise.reject(new Error('Nội dung câu trả lời không được để trống.'));
     }
 
     const useQuote =
-      quoteAndMention &&
+      quote &&
       typeof target.quote?.content === 'string' &&
-      Boolean(target.quote.msgId && target.quote.cliMsgId) &&
+      Boolean(target.quote.msgId && target.quote.cliMsgId && target.quote.uidFrom) &&
       target.quote.msgType !== 'group.poll';
     let params: Record<string, unknown>;
     let path: string;
 
     if (useQuote) {
-      const tag = '@' + (target.senderName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 150) || 'Thành viên');
-      const message = `${tag} ${cleanText}`;
-      const mentionInfo = JSON.stringify([{ pos: 0, uid: target.senderId, len: tag.length, type: 0 }]);
+      let message = cleanText;
+      let mentionInfo: string | undefined;
+      if (mention) {
+        const tag = '@' + (target.senderName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 150) || 'Thành viên');
+        message = `${tag} ${cleanText}`;
+        mentionInfo = JSON.stringify([{ pos: 0, uid: target.senderId, len: tag.length, type: 0 }]);
+      }
       params = {
         grid: target.threadId,
         message,
         clientId: Date.now(),
-        mentionInfo,
         qmsgOwner: target.quote.uidFrom,
         qmsgId: target.quote.msgId,
         qmsgCliId: target.quote.cliMsgId,
@@ -938,6 +941,9 @@ export class FastGroupSender {
         qmsgTTL: target.quote.ttl,
         ttl: 0,
       };
+      if (mentionInfo !== undefined) {
+        params.mentionInfo = mentionInfo;
+      }
       if (target.quote.propertyExt !== undefined) {
         params.qmsgAttach = JSON.stringify(target.quote.propertyExt);
       }

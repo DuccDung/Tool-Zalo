@@ -146,10 +146,19 @@ describe('FastGroupSender native AES parity & speed', () => {
     assert.equal(FastGroupSender.tryCreate(fakeApi), null);
   });
 
-  it('multiplexes concurrent "ok" sends over 1 hot HTTP/2 session and rotates cleanly on GOAWAY', async () => {
+  it('multiplexes concurrent quote-only "ok" replies over 1 hot HTTP/2 session and rotates cleanly on GOAWAY', async () => {
     const { cert, key } = makeSelfSignedCert();
     const keyBuf = randomBytes(32);
-    const receivedPayloads: Array<{ message: string; grid: string }> = [];
+    const receivedPayloads: Array<{
+      message: string;
+      grid: string;
+      qmsgId?: string;
+      qmsgCliId?: string;
+      qmsgOwner?: string;
+      qmsg?: string;
+      qmsgType?: number;
+      mentionInfo?: string;
+    }> = [];
     const sessions = new Set<Http2Session>();
     let nextId = 1;
 
@@ -159,13 +168,22 @@ describe('FastGroupSender native AES parity & speed', () => {
     });
     srv.on('stream', (stream, headers) => {
       assert.equal(headers[':method'], 'POST');
-      assert.equal(headers[':path'], '/api/group/sendmsg?nretry=0&zpw_ver=649&zpw_type=30');
+      assert.equal(headers[':path'], '/api/group/quote?nretry=0&zpw_ver=649&zpw_type=30');
       const chunks: Buffer[] = [];
       stream.on('data', (c: Buffer) => chunks.push(c));
       stream.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         const encParam = new URLSearchParams(body).get('params')!;
-        const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as { message: string; grid: string };
+        const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as {
+          message: string;
+          grid: string;
+          qmsgId?: string;
+          qmsgCliId?: string;
+          qmsgOwner?: string;
+          qmsg?: string;
+          qmsgType?: number;
+          mentionInfo?: string;
+        };
         receivedPayloads.push(decoded);
 
         const inner = fastEncodeAes(
@@ -196,11 +214,11 @@ describe('FastGroupSender native AES parity & speed', () => {
       sender.startWarmup();
       await waitFor(() => sender.isHttp2Ready());
 
-      // Fire 3 concurrent orders simultaneously over the SAME hot HTTP/2 session.
+      // Fire 3 concurrent quote-only orders simultaneously over the SAME hot HTTP/2 session.
       const [r1, r2, r3] = await Promise.all([
-        sender.sendGroupReply(makeTarget('1001'), 'ok', false),
-        sender.sendGroupReply(makeTarget('1002'), 'ok', false),
-        sender.sendGroupReply(makeTarget('1003'), 'ok', false),
+        sender.sendGroupReply(makeTarget('1001'), 'ok', true, false),
+        sender.sendGroupReply(makeTarget('1002'), 'ok', true, false),
+        sender.sendGroupReply(makeTarget('1003'), 'ok', true, false),
       ]);
       assert.equal(r1.protocol, 'h2');
       assert.equal(r1.reusedSocket, true);
@@ -208,17 +226,28 @@ describe('FastGroupSender native AES parity & speed', () => {
       assert.equal(r3.protocol, 'h2');
       assert.equal(sessions.size, 1);
       assert.equal(receivedPayloads.length, 3);
-      assert.equal(receivedPayloads.every((p) => p.message === 'ok'), true);
+      for (const p of receivedPayloads) {
+        assert.equal(p.message, 'ok');
+        assert.equal(p.mentionInfo, undefined);
+        assert.equal(p.qmsgId, '999');
+        assert.equal(p.qmsgCliId, 'cli-999');
+        assert.equal(p.qmsgOwner, '123456');
+        assert.equal(p.qmsg, '1 khách đi Bắc Giang');
+        assert.equal(p.qmsgType, 1);
+      }
 
       // Trigger server GOAWAY -> sender rotates seamlessly to a brand-new H2 session.
       const [firstSession] = [...sessions];
       firstSession!.goaway(0);
       await waitFor(() => sessions.size >= 2 && sender.isHttp2Ready());
 
-      const r4 = await sender.sendGroupReply(makeTarget('1004'), 'ok', false);
+      const r4 = await sender.sendGroupReply(makeTarget('1004'), 'ok', true, false);
       assert.equal(r4.protocol, 'h2');
       assert.equal(r4.reusedSocket, true);
       assert.equal(receivedPayloads.length, 4);
+      assert.equal(receivedPayloads[3]!.message, 'ok');
+      assert.equal(receivedPayloads[3]!.mentionInfo, undefined);
+      assert.equal(receivedPayloads[3]!.qmsgId, '999');
     } finally {
       sender.stop();
       for (const s of sessions) s.destroy();
@@ -226,7 +255,7 @@ describe('FastGroupSender native AES parity & speed', () => {
     }
   });
 
-  it('automatically falls back to HTTP/1.1 when endpoint does not support HTTP/2', async () => {
+  it('automatically falls back to HTTP/1.1 with quote-only payload when endpoint does not support HTTP/2', async () => {
     const { cert, key } = makeSelfSignedCert();
     const keyBuf = randomBytes(32);
 
@@ -236,12 +265,19 @@ describe('FastGroupSender native AES parity & speed', () => {
         res.end('ok');
         return;
       }
+      assert.equal(req.url, '/api/group/quote?nretry=0');
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         const encParam = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('params')!;
-        const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as { message: string };
+        const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as {
+          message: string;
+          qmsgId?: string;
+          mentionInfo?: string;
+        };
         assert.equal(decoded.message, 'ok');
+        assert.equal(decoded.qmsgId, '999');
+        assert.equal(decoded.mentionInfo, undefined);
         const inner = fastEncodeAes(keyBuf, JSON.stringify({ error_code: 0, data: { msgId: 'h1-msg-1' } }));
         res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'keep-alive' });
         res.end(JSON.stringify({ error_code: 0, data: inner }));
@@ -263,7 +299,7 @@ describe('FastGroupSender native AES parity & speed', () => {
     });
 
     try {
-      const receipt = await sender.sendGroupReply(makeTarget('2001'), 'ok', false);
+      const receipt = await sender.sendGroupReply(makeTarget('2001'), 'ok', true, false);
       assert.equal(receipt.protocol, 'h1');
       assert.equal(receipt.msgId, 'h1-msg-1');
     } finally {

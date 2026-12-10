@@ -104,7 +104,7 @@ export interface ZaloLiveSession {
   exportSession(): SavedSession;
   listGroups(): Promise<ZaloGroup[]>;
   sendText(threadId: string, text: string, isGroup: boolean): Promise<string>;
-  replyMessage(target: ReplyTarget, text: string, quoteAndMention: boolean): Promise<ReplyReceipt>;
+  replyMessage(target: ReplyTarget, text: string, quote?: boolean, mention?: boolean): Promise<ReplyReceipt>;
 }
 
 export interface LoginCallbacks {

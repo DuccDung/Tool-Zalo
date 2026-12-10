@@ -207,7 +207,7 @@ export class MessageHub {
     let autoPromise: Promise<ReplyReceipt> | null = null;
     let autoLocalMs: number | null = null;
     if (shouldAutoAccept) {
-      autoPromise = session.replyMessage(target, settings.replyText, false);
+      autoPromise = session.replyMessage(target, settings.replyText, true, false);
       autoLocalMs = Number((performance.now() - hrStart).toFixed(2));
     }
 
@@ -293,7 +293,7 @@ export class MessageHub {
     entry.message.replyError = null;
 
     // Put encrypted POST frame onto the hot socket BEFORE any SSE serialization.
-    const replyPromise = session.replyMessage(entry.target, text, false);
+    const replyPromise = session.replyMessage(entry.target, text, true, false);
     const localMs = Number((performance.now() - hrStart).toFixed(2));
     await this.finalizeReply(entry, replyPromise, text, 'manual', hrStart, localMs);
     return entry.message;

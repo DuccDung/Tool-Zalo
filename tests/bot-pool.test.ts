@@ -97,7 +97,7 @@ class FakeLiveSession implements ZaloLiveSession {
     return `sent-${Date.now()}`;
   }
 
-  async replyMessage(_target: ReplyTarget, _text: string, _quoteAndMention: boolean) {
+  async replyMessage(_target: ReplyTarget, _text: string, _quote = true, _mention = false) {
     return { msgId: `reply-${Date.now()}`, reusedSocket: true };
   }
 }

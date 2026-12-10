@@ -158,26 +158,26 @@ class ZcaLiveSession implements ZaloLiveSession {
     return String(result.message.msgId);
   }
 
-  async replyMessage(target: ReplyTarget, text: string, quoteAndMention: boolean): Promise<ReplyReceipt> {
+  async replyMessage(target: ReplyTarget, text: string, quote = true, mention = false): Promise<ReplyReceipt> {
     const cleanText = text.trim();
     if (!cleanText) {
       throw new Error('Nội dung câu trả lời không được để trống.');
     }
     // Use direct hot-socket native-AES fast path for group replies.
     if (target.isGroup && this.fastSender) {
-      const fast = await this.fastSender.sendGroupReply(target, cleanText, quoteAndMention);
+      const fast = await this.fastSender.sendGroupReply(target, cleanText, quote, mention);
       return { msgId: fast.msgId, reusedSocket: fast.reusedSocket, protocol: fast.protocol };
     }
     const threadType = target.isGroup ? ThreadType.Group : ThreadType.User;
     let payload: Parameters<API['sendMessage']>[0];
-    if (quoteAndMention && target.isGroup) {
+    if (quote && mention && target.isGroup) {
       const tag = '@' + (target.senderName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 150) || 'Thành viên');
       payload = {
         msg: `${tag} ${cleanText}`,
         quote: target.quote,
         mentions: [{ pos: 0, len: tag.length, uid: target.senderId }],
       };
-    } else if (quoteAndMention) {
+    } else if (quote) {
       payload = { msg: cleanText, quote: target.quote };
     } else {
       payload = { msg: cleanText };
