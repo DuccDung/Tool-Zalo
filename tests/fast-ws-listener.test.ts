@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createCipheriv, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, gzipSync } from 'node:zlib';
 import {
   FastZaloListener,
   buildWsPingFrame,
@@ -27,10 +27,11 @@ function makeWsFrame(version: number, cmd: number, subCmd: number, payload: stri
   return frame;
 }
 
-function encryptZaloWsPayload(keyBuf: Buffer, jsonText: string, compress: boolean): string {
+function encryptZaloWsPayload(keyBuf: Buffer, jsonText: string, mode: 'none' | 'zlib' | 'gzip'): string {
   const iv = randomBytes(16);
   const aad = randomBytes(16);
-  const plain = compress ? deflateSync(Buffer.from(jsonText, 'utf8')) : Buffer.from(jsonText, 'utf8');
+  const raw = Buffer.from(jsonText, 'utf8');
+  const plain = mode === 'gzip' ? gzipSync(raw) : mode === 'zlib' ? deflateSync(raw) : raw;
   const cipher = createCipheriv(gcmAlgorithmForKey(keyBuf), keyBuf, iv, { authTagLength: 16 });
   cipher.setAAD(aad);
   const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
@@ -79,8 +80,10 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
       const envelopes = [
         { encrypt: 0, data: jsonText },
         { encrypt: 1, data: deflateSync(Buffer.from(jsonText, 'utf8')).toString('base64') },
-        { encrypt: 2, data: encryptZaloWsPayload(keyBuf, jsonText, true) },
-        { encrypt: 3, data: encryptZaloWsPayload(keyBuf, jsonText, false) },
+        { encrypt: 1, data: gzipSync(Buffer.from(jsonText, 'utf8')).toString('base64') },
+        { encrypt: 2, data: encryptZaloWsPayload(keyBuf, jsonText, 'zlib') },
+        { encrypt: 2, data: encryptZaloWsPayload(keyBuf, jsonText, 'gzip') },
+        { encrypt: 3, data: encryptZaloWsPayload(keyBuf, jsonText, 'none') },
       ];
 
       for (const env of envelopes) {
@@ -133,7 +136,7 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
       ']}}';
     const encryptedEnvelope = JSON.stringify({
       encrypt: 2,
-      data: encryptZaloWsPayload(keyBuf, batchJson, true),
+      data: encryptZaloWsPayload(keyBuf, batchJson, 'gzip'),
     });
     listener.processFrame(makeWsFrame(1, 521, 0, encryptedEnvelope));
 
@@ -172,7 +175,7 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
         ],
       },
     });
-    const env = { encrypt: 2, data: encryptZaloWsPayload(keyBuf, jsonText, true) };
+    const env = { encrypt: 2, data: encryptZaloWsPayload(keyBuf, jsonText, 'gzip') };
 
     for (let i = 0; i < 20; i++) fastDecodeWsEvent(env, keyBuf);
     const t0 = performance.now();

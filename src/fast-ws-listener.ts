@@ -1,6 +1,6 @@
 import { createDecipheriv } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { inflateSync } from 'node:zlib';
+import { inflateRawSync, unzipSync } from 'node:zlib';
 import WebSocket from 'ws';
 import type { API, SendMessageQuote } from 'zca-js';
 import { cachedIpv4Lookup } from './fast-transport.js';
@@ -48,11 +48,23 @@ export function safeParseZaloJson(raw: string): unknown {
   });
 }
 
+function decompressWsPayload(buf: Buffer): Buffer {
+  try {
+    // Auto-detects both GZIP (1f 8b, used by Zalo WS) and ZLIB (78 9c), matching pako.inflate().
+    return unzipSync(buf);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'Z_DATA_ERROR') {
+      return inflateRawSync(buf);
+    }
+    throw err;
+  }
+}
+
 /**
  * Synchronous native C++ replacement for zca-js `decodeEventData()`:
  * - Zero libuv threadpool hops (replaces async WebCrypto `crypto.subtle`)
  * - Reuses pre-decoded cipherKey Buffer (zero per-frame key import)
- * - Native C `zlib.inflateSync` (replaces pure-JS `pako.inflate`)
+ * - Native C `zlib.unzipSync` supporting both GZIP & ZLIB (replaces pure-JS `pako.inflate`)
  * - Native V8 `JSON.parse` with 64-bit ID preservation (replaces `json-bigint`)
  */
 export function fastDecodeWsEvent(parsed: FastWsEnvelope, cipherKeyBuf: Buffer | null): unknown {
@@ -86,7 +98,7 @@ export function fastDecodeWsEvent(parsed: FastWsEnvelope, cipherKeyBuf: Buffer |
     decryptedBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   }
 
-  const jsonBuf = encryptType === 3 ? decryptedBuf : inflateSync(decryptedBuf);
+  const jsonBuf = encryptType === 3 ? decryptedBuf : decompressWsPayload(decryptedBuf);
   const text = jsonBuf.toString('utf8');
   if (!text) return null;
   return safeParseZaloJson(text);

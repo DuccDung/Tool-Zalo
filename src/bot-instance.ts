@@ -446,8 +446,10 @@ export class BotInstance {
         if (generation !== this.generation) return;
         this.onSocketClosed(code, generation);
       },
-      error: () => {
+      error: (err) => {
         if (generation !== this.generation) return;
+        const detail = err instanceof Error ? err.message : String(err ?? 'unknown');
+        console.error(`[bot:${this.id.slice(0, 8)}] Zalo session error:`, detail);
         this.warning = 'Kết nối Zalo vừa gặp lỗi tạm thời.';
         this.updatedAt = new Date().toISOString();
         this.onStateChange();
