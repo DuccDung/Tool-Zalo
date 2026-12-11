@@ -12,7 +12,7 @@ import { performance } from 'node:perf_hooks';
 import { connect as tlsConnect, type ConnectionOptions as TlsConnectionOptions } from 'node:tls';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import type { API } from 'zca-js';
-import type { ReplyTarget } from './types.js';
+import { canQuoteReply, ReplyFailure, type ReplyAttempt, type ReplyTarget } from './types.js';
 
 const ZERO_IV = Buffer.alloc(16, 0);
 const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -25,12 +25,9 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const H2_RECONNECT_DELAYS_MS = [0, 500, 1_500, 5_000, 15_000];
 const H2_COLD_RETRY_DELAYS_MS = [500, 1_500, 5_000, 15_000];
 
-const SAFE_H2_RETRY_CODES = new Set([
-  'ERR_HTTP2_INVALID_SESSION',
-  'ERR_HTTP2_GOAWAY_SESSION',
-  'ERR_HTTP2_SESSION_ERROR',
-  'ERR_HTTP2_STREAM_CANCEL',
-]);
+const H2_RECONNECT_READY_MS = 50;
+const H2_SETUP_TIMEOUT_MS = 5_000;
+const H1_FALLBACK_WARMUP_DELAY_MS = 150;
 
 interface DnsCacheEntry {
   addresses: string[];
@@ -375,6 +372,8 @@ export interface FastSendResult {
   protocol: 'h2' | 'h1';
   edgeIp?: string;
   pingRttMs?: number | null;
+  attempts?: ReplyAttempt[];
+  prepareMs?: number;
 }
 
 export interface EdgeEndpoint {
@@ -410,13 +409,13 @@ interface H2Slot {
   pinnedIp: string | null;
   session: ClientHttp2Session | null;
   ready: boolean;
-  connectedOnce: boolean;
-  connectFailures: number;
   reconnectAttempt: number;
   cachedTlsSession?: Buffer;
   lastPingRttMs: number | null;
   emaPingMs: number | null;
+  emaResponseMs: number | null;
   inFlight: number;
+  readyTimer?: NodeJS.Timeout;
   pingTimer?: NodeJS.Timeout;
   pingInitTimer?: NodeJS.Timeout;
   reconnectTimer?: NodeJS.Timeout;
@@ -451,8 +450,11 @@ export class FastGroupSender {
   private h2QuoteHeaders: OutgoingHttpHeaders;
 
   private readonly slots: H2Slot[] = [];
-  private h2Disabled = false;
+  private readonly h2Sessions = new Set<ClientHttp2Session>();
+  private readonly lastGoawayStream = new WeakMap<ClientHttp2Session, number>();
+  private readonly h2Disabled: boolean;
   private h1WarmupTimer?: NodeJS.Timeout;
+  private h1WarmupDelay?: NodeJS.Timeout;
   private dnsRefreshTimer?: NodeJS.Timeout;
   private stopped = false;
 
@@ -533,11 +535,10 @@ export class FastGroupSender {
       pinnedIp,
       session: null,
       ready: false,
-      connectedOnce: false,
-      connectFailures: 0,
       reconnectAttempt: 0,
       lastPingRttMs: null,
       emaPingMs: null,
+      emaResponseMs: null,
       inFlight: 0,
     };
   }
@@ -717,9 +718,8 @@ export class FastGroupSender {
       for (const slot of this.slots) {
         this.ensureSlotSession(slot);
       }
-    } else {
-      this.startH1Warmup();
     }
+    this.scheduleH1Warmup();
   }
 
   private clearSlotReconnectTimers(slot: H2Slot): void {
@@ -745,7 +745,7 @@ export class FastGroupSender {
   }
 
   private scheduleSlotReconnect(slot: H2Slot, wasConnected: boolean): void {
-    if (this.stopped || this.h2Disabled || slot.reconnectTimer || slot.reconnectImmediate) return;
+    if (this.stopped || this.h2Disabled || slot.session || slot.reconnectTimer || slot.reconnectImmediate) return;
     const schedule = wasConnected ? H2_RECONNECT_DELAYS_MS : H2_COLD_RETRY_DELAYS_MS;
     const delayMs = schedule[Math.min(slot.reconnectAttempt, schedule.length - 1)]!;
     slot.reconnectAttempt++;
@@ -776,12 +776,24 @@ export class FastGroupSender {
       return slot.session;
     }
     this.clearSlotReconnectTimers(slot);
+    if (!this.customEndpoints && slot.reconnectAttempt >= 2) {
+      const peer = this.slots.find((candidate) => candidate !== slot);
+      const ranked = getRankedCachedIps(this.hostname);
+      const available = ranked.filter((ip) => ip !== slot.pinnedIp && ip !== peer?.pinnedIp);
+      const alternate = peer?.pinnedIp ? selectDiverseIps([peer.pinnedIp, ...available], 2)[1] : available[0];
+      if (alternate) {
+        slot.pinnedIp = alternate;
+        slot.targetHost = alternate;
+        slot.edgeLabel = alternate;
+        slot.cachedTlsSession = undefined;
+      }
+    }
 
     const pinnedIp = slot.pinnedIp ?? (this.customEndpoints ? null : getCachedBestIp(this.hostname));
     const targetHost = pinnedIp ?? slot.targetHost;
     const targetPort = slot.targetPort;
     const servername = isIP(this.hostname) === 0 ? this.hostname : undefined;
-    let connectedThisSession = false;
+    let healthy = false;
 
     const session = http2Connect(slot.origin, {
       createConnection: () => {
@@ -804,75 +816,69 @@ export class FastGroupSender {
     });
 
     slot.session = session;
+    this.h2Sessions.add(session);
     slot.ready = false;
+    slot.lastPingRttMs = null;
+    slot.emaPingMs = null;
+    slot.emaResponseMs = null;
+    const setupTimer = setTimeout(() => session.destroy(), H2_SETUP_TIMEOUT_MS);
+    setupTimer.unref();
 
-    session.once('connect', () => {
-      if (this.stopped) {
-        session.destroy();
-        return;
-      }
-      connectedThisSession = true;
-      if (slot.session === session) {
+    session.once('remoteSettings', () => {
+      clearTimeout(setupTimer);
+      if (this.stopped || slot.session !== session) return;
+      // An edge can send SETTINGS and immediately drain the connection.
+      slot.readyTimer = setTimeout(() => {
+        slot.readyTimer = undefined;
+        if (this.stopped || slot.session !== session || session.closed || session.destroyed) return;
         const remoteAddr = session.socket?.remoteAddress;
         if (!this.customEndpoints && remoteAddr) {
           slot.pinnedIp = remoteAddr;
           slot.targetHost = remoteAddr;
           slot.edgeLabel = remoteAddr;
         }
+        healthy = true;
         slot.ready = true;
-        slot.connectedOnce = true;
-        slot.connectFailures = 0;
         slot.reconnectAttempt = 0;
         this.stopH1Warmup();
         this.startSlotPingLoop(slot, session);
-      }
+      }, H2_RECONNECT_READY_MS);
+      slot.readyTimer.unref();
     });
 
-    session.on('goaway', () => {
-      // Zero-downtime rotation: detach immediately, reconnect this slot while the peer slot serves live orders.
-      if (slot.session === session) {
-        slot.session = null;
-        slot.ready = false;
-        this.clearSlotPingTimers(slot);
-        if (!this.stopped && !this.h2Disabled) {
-          this.ensureSlotSession(slot);
-        }
-      }
+    const detach = () => {
+      if (slot.session !== session) return;
+      clearTimeout(slot.readyTimer);
+      slot.readyTimer = undefined;
+      slot.session = null;
+      slot.ready = false;
+      this.clearSlotPingTimers(slot);
+      this.scheduleH1Warmup();
+    };
+
+    session.on('goaway', (_code, lastStreamId) => {
+      const previous = this.lastGoawayStream.get(session) ?? Infinity;
+      this.lastGoawayStream.set(session, Math.min(previous, lastStreamId));
+      detach();
+      this.scheduleSlotReconnect(slot, healthy);
       if (!session.closed && !session.destroyed) {
         session.close();
       }
     });
 
     session.on('error', () => {
-      if (pinnedIp && !connectedThisSession && !this.customEndpoints) {
+      if (pinnedIp && !healthy && !this.customEndpoints) {
         demoteIp(this.hostname, pinnedIp);
       }
-      if (slot.session === session) {
-        slot.session = null;
-        slot.ready = false;
-        this.clearSlotPingTimers(slot);
-      }
+      if (slot.session === session) slot.ready = false;
     });
 
     session.on('close', () => {
-      if (slot.session === session) {
-        slot.session = null;
-        slot.ready = false;
-        this.clearSlotPingTimers(slot);
-      }
-      if (this.stopped) return;
-      if (!connectedThisSession) {
-        slot.connectFailures++;
-        const anyEverConnected = this.slots.some((s) => s.connectedOnce);
-        const allFailedTwice = this.slots.every((s) => !s.connectedOnce && s.connectFailures >= 2);
-        if (!anyEverConnected && allFailedTwice) {
-          // Server rejected or failed H2 across all slots; fall back cleanly to warm HTTP/1.1 pool.
-          this.h2Disabled = true;
-          this.startH1Warmup();
-          return;
-        }
-      }
-      this.scheduleSlotReconnect(slot, connectedThisSession);
+      clearTimeout(setupTimer);
+      this.h2Sessions.delete(session);
+      if (slot.session !== session) return;
+      detach();
+      this.scheduleSlotReconnect(slot, healthy);
     });
 
     return session;
@@ -894,6 +900,7 @@ export class FastGroupSender {
         slot.emaPingMs = null;
         this.clearSlotPingTimers(slot);
         session.destroy();
+        this.scheduleH1Warmup();
         if (!this.stopped && !this.h2Disabled) {
           this.ensureSlotSession(slot);
         }
@@ -914,6 +921,7 @@ export class FastGroupSender {
             slot.emaPingMs = null;
             this.clearSlotPingTimers(slot);
             session.destroy();
+            this.scheduleH1Warmup();
             if (!this.stopped && !this.h2Disabled) {
               this.ensureSlotSession(slot);
             }
@@ -963,19 +971,13 @@ export class FastGroupSender {
     for (const slot of this.slots) {
       if (slot.index === excludeIndex) continue;
       if (!this.isSlotReady(slot)) continue;
-      const score = (slot.emaPingMs ?? 15) + slot.inFlight * 2;
+      const score = (slot.emaResponseMs ?? slot.emaPingMs ?? 15) + slot.inFlight * 2;
       if (score < bestScore) {
         bestScore = score;
         bestReady = slot;
       }
     }
-    if (bestReady) return bestReady;
-
-    for (const slot of this.slots) {
-      if (slot.index === excludeIndex) continue;
-      return slot;
-    }
-    return null;
+    return bestReady;
   }
 
   private startH1Warmup(): void {
@@ -989,7 +991,19 @@ export class FastGroupSender {
     this.h1WarmupTimer.unref();
   }
 
+  private scheduleH1Warmup(): void {
+    if (this.stopped || this.h1WarmupTimer || this.h1WarmupDelay ||
+        this.slots.some((slot) => this.isSlotReady(slot))) return;
+    this.h1WarmupDelay = setTimeout(() => {
+      this.h1WarmupDelay = undefined;
+      this.startH1Warmup();
+    }, this.h2Disabled ? 0 : H1_FALLBACK_WARMUP_DELAY_MS);
+    this.h1WarmupDelay.unref();
+  }
+
   private stopH1Warmup(): void {
+    clearTimeout(this.h1WarmupDelay);
+    this.h1WarmupDelay = undefined;
     if (this.h1WarmupTimer) {
       clearInterval(this.h1WarmupTimer);
       this.h1WarmupTimer = undefined;
@@ -1043,18 +1057,13 @@ export class FastGroupSender {
       this.dnsRefreshTimer = undefined;
     }
     for (const slot of this.slots) {
+      clearTimeout(slot.readyTimer);
       this.clearSlotPingTimers(slot);
       this.clearSlotReconnectTimers(slot);
-      if (slot.session) {
-        try {
-          slot.session.destroy();
-        } catch {
-          // ignore teardown errors
-        }
-        slot.session = null;
-        slot.ready = false;
-      }
+      slot.session = null;
+      slot.ready = false;
     }
+    for (const session of this.h2Sessions) session.destroy();
     this.agent.destroy();
   }
 
@@ -1064,7 +1073,7 @@ export class FastGroupSender {
     rawBody: Buffer,
   ): string {
     if (!statusCode || statusCode < 200 || statusCode >= 300) {
-      throw new Error(`Zalo trả về mã HTTP ${statusCode ?? 0}.`);
+      throw new ReplyFailure('unknown', `Zalo trả về mã HTTP ${statusCode ?? 0}.`);
     }
     let outer: { error_code?: number | string; error_message?: string; data?: string };
     let inner: { error_code?: number | string; error_message?: string; data?: { msgId?: string | number } };
@@ -1074,8 +1083,11 @@ export class FastGroupSender {
     } catch {
       throw new Error('Không đọc được phản hồi xác nhận từ Zalo.');
     }
-    if (Number(outer.error_code) !== 0 || typeof outer.data !== 'string') {
-      throw new Error(outer.error_message || 'Zalo từ chối gửi tin nhắn.');
+    if (Number.isFinite(Number(outer?.error_code)) && Number(outer.error_code) !== 0) {
+      throw new ReplyFailure('rejected', outer.error_message || 'Zalo từ chối gửi tin nhắn.');
+    }
+    if (Number(outer?.error_code) !== 0 || typeof outer.data !== 'string') {
+      throw new Error('Không đọc được phản hồi xác nhận từ Zalo.');
     }
     try {
       inner = JSON.parse(fastDecodeAes(this.keyBuf, outer.data)) as {
@@ -1086,36 +1098,55 @@ export class FastGroupSender {
     } catch {
       throw new Error('Không đọc được phản hồi xác nhận từ Zalo.');
     }
-    if (Number(inner.error_code) !== 0) {
-      throw new Error(inner.error_message || 'Zalo không chấp nhận phản hồi.');
+    if (Number.isFinite(Number(inner?.error_code)) && Number(inner.error_code) !== 0) {
+      throw new ReplyFailure('rejected', inner.error_message || 'Zalo không chấp nhận phản hồi.');
     }
     const msgId = inner.data?.msgId;
-    if (!msgId) {
+    if (Number(inner.error_code) !== 0 || !msgId) {
       throw new Error('Zalo không xác nhận mã tin nhắn đã gửi.');
     }
     return String(msgId);
   }
 
-  private sendViaH2Slot(slot: H2Slot, useQuote: boolean, body: Buffer): Promise<FastSendResult> {
-    const wasReady = this.isSlotReady(slot);
-    const session = this.ensureSlotSession(slot);
-    if (!session) {
-      return Promise.reject(Object.assign(new Error('HTTP/2 session unavailable'), { safeToFallback: true }));
+  private sendViaH2Slot(
+    slot: H2Slot,
+    useQuote: boolean,
+    body: Buffer,
+    deadline: number,
+    attempts: ReplyAttempt[],
+  ): Promise<FastSendResult> {
+    const session = slot.session;
+    const started = performance.now();
+    if (!session || !this.isSlotReady(slot) || started >= deadline) {
+      return Promise.reject(new ReplyFailure('retryable', 'Kết nối HTTP/2 chưa sẵn sàng.'));
     }
 
     return new Promise<FastSendResult>((resolve, reject) => {
       let settled = false;
-      let responseStarted = false;
+      let responseHeadersMs: number | null = null;
+      const edge = slot.edgeLabel;
       slot.inFlight++;
 
       const done = (err: Error | null, value?: FastSendResult) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timeout);
         slot.inFlight = Math.max(0, slot.inFlight - 1);
-        if (err) reject(err);
+        const failure = err && (err instanceof ReplyFailure ? err : new ReplyFailure('unknown', err.message));
+        attempts.push({
+          protocol: 'h2', edge, reusedSocket: true, responseHeadersMs,
+          totalMs: performance.now() - started, outcome: failure ? failure.outcome : 'confirmed',
+        });
+        if (value && responseHeadersMs !== null && slot.session === session) {
+          slot.emaResponseMs = slot.emaResponseMs === null
+            ? responseHeadersMs
+            : slot.emaResponseMs * 0.8 + responseHeadersMs * 0.2;
+        }
+        if (failure) reject(failure);
         else resolve(value!);
       };
 
+      let timeout: NodeJS.Timeout | undefined;
       let stream;
       try {
         const headers: OutgoingHttpHeaders = {
@@ -1124,9 +1155,7 @@ export class FastGroupSender {
         };
         stream = session.request(headers, { endStream: false });
       } catch (err) {
-        const wrapped = err instanceof Error ? err : new Error(String(err));
-        (wrapped as Error & { safeToFallback?: boolean }).safeToFallback = true;
-        done(wrapped);
+        done(new ReplyFailure('retryable', err instanceof Error ? err.message : String(err)));
         return;
       }
 
@@ -1134,13 +1163,13 @@ export class FastGroupSender {
       let contentEncoding: string | undefined;
       const chunks: Buffer[] = [];
 
-      stream.setTimeout(this.requestTimeoutMs, () => {
+      timeout = setTimeout(() => {
+        done(new ReplyFailure('unknown', 'Hết thời gian chờ phản hồi từ Zalo.'));
         stream.close(http2Constants.NGHTTP2_CANCEL);
-        done(new Error('Hết thời gian chờ phản hồi từ Zalo.'));
-      });
+      }, Math.max(1, deadline - performance.now()));
 
       stream.on('response', (headers) => {
-        responseStarted = true;
+        responseHeadersMs = performance.now() - started;
         const rawStatus = headers[':status'];
         statusCode = typeof rawStatus === 'number' ? rawStatus : Number(rawStatus);
         const enc = headers['content-encoding'];
@@ -1155,9 +1184,9 @@ export class FastGroupSender {
           const pingRttMs = slot.lastPingRttMs !== null ? Number(slot.lastPingRttMs.toFixed(1)) : null;
           done(null, {
             msgId,
-            reusedSocket: wasReady,
+            reusedSocket: true,
             protocol: 'h2',
-            edgeIp: slot.edgeLabel,
+            edgeIp: edge,
             pingRttMs,
           });
         } catch (err) {
@@ -1165,40 +1194,44 @@ export class FastGroupSender {
         }
       });
 
-      stream.on('close', () => {
-        if (settled) return;
-        if (stream.rstCode === http2Constants.NGHTTP2_REFUSED_STREAM && !responseStarted) {
-          done(Object.assign(new Error('HTTP/2 stream refused before processing'), { safeToFallback: true }));
-          return;
-        }
-        if (!responseStarted) {
-          done(new Error('Kết nối HTTP/2 bị đóng trước khi Zalo xác nhận.'));
-        }
-      });
-
-      stream.on('error', (err: NodeJS.ErrnoException) => {
-        const code = err?.code || '';
-        const isRefused = stream.rstCode === http2Constants.NGHTTP2_REFUSED_STREAM;
-        const canFallback =
-          !responseStarted &&
-          (isRefused || SAFE_H2_RETRY_CODES.has(code) || (!wasReady && !slot.ready));
-        if (canFallback) {
-          (err as Error & { safeToFallback?: boolean }).safeToFallback = true;
-        }
-        done(err);
-      });
+      const interrupted = () => {
+        const last = this.lastGoawayStream.get(session);
+        const unprocessed = responseHeadersMs === null &&
+          (stream.rstCode === http2Constants.NGHTTP2_REFUSED_STREAM ||
+            (last !== undefined && stream.id !== undefined && stream.id > last));
+        done(new ReplyFailure(
+          unprocessed ? 'retryable' : 'unknown',
+          unprocessed ? 'HTTP/2 từ chối stream trước khi xử lý.' : 'Kết nối HTTP/2 đóng trước khi Zalo xác nhận.',
+        ));
+      };
+      // Node emits close even after error. Classify the final reset code and GOAWAY there.
+      stream.on('error', () => {});
+      stream.on('close', interrupted);
 
       stream.end(body);
     });
   }
 
-  private sendViaH1(path: string, body: Buffer): Promise<FastSendResult> {
+  private sendViaH1(path: string, body: Buffer, deadline: number, attempts: ReplyAttempt[]): Promise<FastSendResult> {
+    const started = performance.now();
+    if (this.stopped || started >= deadline) {
+      return Promise.reject(new ReplyFailure('retryable', 'Hết thời gian chuyển kết nối gửi phản hồi.'));
+    }
     return new Promise<FastSendResult>((resolve, reject) => {
       let settled = false;
+      let responseHeadersMs: number | null = null;
+      let edge = this.hostname;
+      let reusedSocket = false;
       const done = (err: Error | null, value?: FastSendResult) => {
         if (settled) return;
         settled = true;
-        if (err) reject(err);
+        clearTimeout(timeout);
+        const failure = err && (err instanceof ReplyFailure ? err : new ReplyFailure('unknown', err.message));
+        attempts.push({
+          protocol: 'h1', edge, reusedSocket, responseHeadersMs,
+          totalMs: performance.now() - started, outcome: failure ? failure.outcome : 'confirmed',
+        });
+        if (failure) reject(failure);
         else resolve(value!);
       };
 
@@ -1221,16 +1254,16 @@ export class FastGroupSender {
             Referer: 'https://chat.zalo.me/',
             'User-Agent': this.userAgent,
           },
-          timeout: this.requestTimeoutMs,
         },
         (res) => {
-          const reusedSocket = req.reusedSocket;
-          const remoteIp = res.socket?.remoteAddress ?? getCachedBestIp(this.hostname) ?? this.hostname;
+          responseHeadersMs = performance.now() - started;
+          reusedSocket = req.reusedSocket;
+          edge = res.socket?.remoteAddress ?? this.hostname;
           const closedByServer = res.headers.connection?.toLowerCase() === 'close';
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
           res.on('end', () => {
-            if (closedByServer && this.h2Disabled && !this.stopped) {
+            if (closedByServer && this.h1WarmupTimer && !this.stopped) {
               setImmediate(() => {
                 if (!this.stopped) this.probeH1Socket(false);
               });
@@ -1242,7 +1275,7 @@ export class FastGroupSender {
                 Array.isArray(enc) ? enc[0] : enc,
                 Buffer.concat(chunks),
               );
-              done(null, { msgId, reusedSocket, protocol: 'h1', edgeIp: remoteIp, pingRttMs: null });
+              done(null, { msgId, reusedSocket, protocol: 'h1', edgeIp: edge, pingRttMs: null });
             } catch (err) {
               done(err instanceof Error ? err : new Error('Không đọc được phản hồi xác nhận từ Zalo.'));
             }
@@ -1251,28 +1284,33 @@ export class FastGroupSender {
         },
       );
 
+      const timeout = setTimeout(() => {
+        req.destroy(new ReplyFailure('unknown', 'Hết thời gian chờ phản hồi từ Zalo.'));
+      }, Math.max(1, deadline - performance.now()));
       req.on('socket', (socket: Socket) => {
+        reusedSocket = req.reusedSocket;
+        edge = socket.remoteAddress ?? edge;
         socket.setNoDelay(true);
-      });
-      req.on('timeout', () => {
-        req.destroy(new Error('Hết thời gian chờ phản hồi từ Zalo.'));
       });
       req.on('error', (err) => done(err));
       req.end(body);
     });
   }
 
-  sendGroupReply(target: ReplyTarget, text: string, quote = true, mention = false): Promise<FastSendResult> {
+  async sendGroupReply(
+    target: ReplyTarget, text: string, quote = true, mention = false, replyDeadline = Infinity,
+  ): Promise<FastSendResult> {
+    const started = performance.now();
+    const deadline = Math.min(started + this.requestTimeoutMs, replyDeadline);
     const cleanText = text.trim();
     if (!cleanText) {
-      return Promise.reject(new Error('Nội dung câu trả lời không được để trống.'));
+      throw new ReplyFailure('rejected', 'Nội dung câu trả lời không được để trống.');
     }
 
-    const useQuote =
-      quote &&
-      typeof target.quote?.content === 'string' &&
-      Boolean(target.quote.msgId && target.quote.cliMsgId && target.quote.uidFrom) &&
-      target.quote.msgType !== 'group.poll';
+    if (quote && !canQuoteReply(target)) {
+      throw new ReplyFailure('rejected', 'Tin gốc thiếu dữ liệu để gửi phản hồi có trích dẫn.');
+    }
+    const useQuote = quote;
     let params: Record<string, unknown>;
     let path: string;
 
@@ -1318,29 +1356,33 @@ export class FastGroupSender {
 
     const encrypted = fastEncodeAes(this.keyBuf, JSON.stringify(params));
     const body = encodeBase64FormParam(encrypted);
+    const prepareMs = performance.now() - started;
 
-    if (!this.h2Disabled) {
+    const attempts: ReplyAttempt[] = [];
+    try {
       const primary = this.pickBestH2Slot();
       if (primary) {
-        return this.sendViaH2Slot(primary, useQuote, body).catch((err: Error & { safeToFallback?: boolean }) => {
-          if (!err || !err.safeToFallback) throw err;
-          // Safe pre-execution failover: try hot peer H2 slot first before falling back to HTTP/1.1.
-          const backup = this.pickBestH2Slot(primary.index);
-          if (backup && this.isSlotReady(backup)) {
-            return this.sendViaH2Slot(backup, useQuote, body).catch(
-              (err2: Error & { safeToFallback?: boolean }) => {
-                if (err2 && err2.safeToFallback) {
-                  return this.sendViaH1(path, body);
-                }
-                throw err2;
-              },
-            );
+        try {
+          return { ...await this.sendViaH2Slot(primary, useQuote, body, deadline, attempts), attempts, prepareMs };
+        } catch (error) {
+          if (!(error instanceof ReplyFailure) || error.outcome !== 'retryable') throw error;
+        }
+        const backup = this.pickBestH2Slot(primary.index);
+        if (backup) {
+          try {
+            return { ...await this.sendViaH2Slot(backup, useQuote, body, deadline, attempts), attempts, prepareMs };
+          } catch (error) {
+            if (!(error instanceof ReplyFailure) || error.outcome !== 'retryable') throw error;
           }
-          return this.sendViaH1(path, body);
-        });
+        }
       }
+      return { ...await this.sendViaH1(path, body, deadline, attempts), attempts, prepareMs };
+    } catch (error) {
+      if (error instanceof ReplyFailure) {
+        error.attempts = attempts;
+        error.prepareMs = prepareMs;
+      }
+      throw error;
     }
-
-    return this.sendViaH1(path, body);
   }
 }

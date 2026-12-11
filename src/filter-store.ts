@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { atomicWrite, WriteQueue } from './atomic-write.js';
 import { compileFilter, type CompiledFilter } from './keyword-matcher.js';
 import type { FilterSettings, IncludeMode } from './types.js';
 
@@ -35,23 +35,8 @@ export function defaultFilterSettings(): FilterSettings {
     replyText: 'ok',
     quoteAndMention: false,
     autoAccept: false,
+    fallbackBot: false,
   };
-}
-
-function atomicWrite(targetFile: string, content: string): void {
-  const tempFile = `${targetFile}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tempFile, content, { mode: 0o600, flag: 'wx', flush: true });
-    renameSync(tempFile, targetFile);
-  } finally {
-    if (existsSync(tempFile)) {
-      try {
-        unlinkSync(tempFile);
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
 }
 
 function sanitizeKeywords(raw: unknown, label: string): string[] {
@@ -135,6 +120,7 @@ function sanitizeSettings(raw: Partial<FilterSettings>, fallback: FilterSettings
 
   const quoteAndMention = false;
   const autoAccept = raw.autoAccept !== undefined ? Boolean(raw.autoAccept) : fallback.autoAccept;
+  const fallbackBot = raw.fallbackBot !== undefined ? raw.fallbackBot === true : fallback.fallbackBot;
 
   return {
     enabled,
@@ -145,6 +131,7 @@ function sanitizeSettings(raw: Partial<FilterSettings>, fallback: FilterSettings
     replyText,
     quoteAndMention,
     autoAccept,
+    fallbackBot,
   };
 }
 
@@ -154,6 +141,7 @@ export class FilterStore {
   private readonly compiledByUser = new Map<string, CompiledFilter>();
   private readonly defaultSettings: Readonly<FilterSettings>;
   private readonly defaultCompiled: CompiledFilter;
+  private readonly writes = new WriteQueue();
 
   constructor(dataDir: string) {
     const dir = resolve(dataDir);
@@ -184,15 +172,6 @@ export class FilterStore {
     }
   }
 
-  private persist(): void {
-    const byUser: Record<string, FilterSettings> = {};
-    for (const [userId, settings] of this.settingsByUser) {
-      byUser[userId] = settings;
-    }
-    const payload: FiltersFile = { version: 1, byUser };
-    atomicWrite(this.file, JSON.stringify(payload, null, 2));
-  }
-
   get(userId: string): FilterSettings {
     const existing = this.settingsByUser.get(userId);
     return existing ? structuredClone(existing) : defaultFilterSettings();
@@ -206,12 +185,20 @@ export class FilterStore {
     return this.compiledByUser.get(userId) ?? this.defaultCompiled;
   }
 
-  update(userId: string, patch: Partial<FilterSettings>): FilterSettings {
-    const current = this.settingsByUser.get(userId) ?? defaultFilterSettings();
-    const next = sanitizeSettings(patch, current);
-    this.settingsByUser.set(userId, next);
-    this.compiledByUser.set(userId, compileFilter(next));
-    this.persist();
-    return structuredClone(next);
+  update(userId: string, patch: Partial<FilterSettings>): Promise<FilterSettings> {
+    return this.writes.run(async () => {
+      const next = sanitizeSettings(patch, this.peek(userId));
+      const compiled = compileFilter(next);
+      const byUser = { ...Object.fromEntries(this.settingsByUser), [userId]: next };
+      const payload: FiltersFile = { version: 1, byUser };
+      await atomicWrite(this.file, JSON.stringify(payload, null, 2));
+      this.settingsByUser.set(userId, next);
+      this.compiledByUser.set(userId, compiled);
+      return structuredClone(next);
+    });
+  }
+
+  flush(): Promise<void> {
+    return this.writes.flush();
   }
 }

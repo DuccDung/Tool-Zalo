@@ -582,6 +582,7 @@
     }
     .setting-row:first-of-type { border-top: none; padding-top: 2px; }
     .setting-label { font-size: 13px; color: #1e293b; font-weight: 500; }
+    .auto-scope { margin: 4px 0 0; font-size: 12px; color: #64748b; }
     .inline-reply {
       display: flex;
       align-items: center;
@@ -787,12 +788,12 @@
         </span>
         <button type="button" class="f-pill active" data-feed-filter="matched">Khớp (<span id="cntMatched">0</span>)</button>
         <button type="button" class="f-pill" data-feed-filter="all">Tất cả (<span id="cntAll">0</span>)</button>
-        <button type="button" class="f-pill" data-feed-filter="accepted">Đã nhận (<span id="cntAccepted">0</span>)</button>
+        <button type="button" class="f-pill" data-feed-filter="accepted">Đã gửi (<span id="cntAccepted">0</span>)</button>
       </div>
       <div class="topbar-right">
-        <span class="auto-label">Auto</span>
+        <span id="quickAutoLabel" class="auto-label">Auto</span>
         <label class="switch" title="Tự động nhận đơn ngay khi khớp từ khóa">
-          <input id="quickAutoToggle" type="checkbox">
+          <input id="quickAutoToggle" type="checkbox" aria-label="Tự động nhận đơn" disabled>
           <span class="switch-track"></span>
         </label>
       </div>
@@ -889,9 +890,22 @@
             <input id="replyTextInput" class="text-input" type="text" maxlength="500" placeholder="ok">
           </div>
           <div class="setting-row">
-            <span class="setting-label">Tự động nhận ngay khi khớp (Auto)</span>
+            <div>
+              <span class="setting-label">Tự động nhận ngay khi khớp (Auto)</span>
+              <p id="filterAutoScope" class="auto-scope"></p>
+            </div>
             <label class="switch">
-              <input id="filterAutoToggle" type="checkbox">
+              <input id="filterAutoToggle" type="checkbox" aria-label="Tự động nhận đơn" aria-describedby="filterAutoScope">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <label class="setting-label" for="fallbackBotToggle">Dùng bot dự phòng</label>
+              <p id="fallbackBotInfo" class="auto-scope">Cho phép tài khoản Zalo khác của bạn trả lời khi bot đó cũng nhận được tin và lượt gửi trước chưa được xử lý.</p>
+            </div>
+            <label class="switch">
+              <input id="fallbackBotToggle" type="checkbox" aria-describedby="fallbackBotInfo">
               <span class="switch-track"></span>
             </label>
           </div>
@@ -994,6 +1008,7 @@
     const cntAll = document.getElementById('cntAll');
     const cntAccepted = document.getElementById('cntAccepted');
     const quickAutoToggle = document.getElementById('quickAutoToggle');
+    const quickAutoLabel = document.getElementById('quickAutoLabel');
     const navOrderBadge = document.getElementById('navOrderBadge');
     const navBotDot = document.getElementById('navBotDot');
 
@@ -1013,6 +1028,8 @@
     const excludeChipsEl = document.getElementById('excludeChips');
     const replyTextInput = document.getElementById('replyTextInput');
     const filterAutoToggle = document.getElementById('filterAutoToggle');
+    const filterAutoScope = document.getElementById('filterAutoScope');
+    const fallbackBotToggle = document.getElementById('fallbackBotToggle');
     const saveFilterBtn = document.getElementById('saveFilterBtn');
 
     const addBotBtn = document.getElementById('addBotBtn');
@@ -1054,8 +1071,12 @@
       replyText: 'ok',
       quoteAndMention: false,
       autoAccept: false,
+      fallbackBot: false,
     };
     let filterDirty = false;
+    let savedFilter = null;
+    let savingQuickAuto = false;
+    let orderPointerType = '';
     let groupSearchQuery = '';
     let lastOrdersRenderSig = '';
     let eventSource = null;
@@ -1152,6 +1173,8 @@
       currentGroups = [];
       currentMessages = [];
       filterDirty = false;
+      savedFilter = null;
+      updateQuickAuto();
       groupSearchQuery = '';
       groupSearchInput.value = '';
       lastOrdersRenderSig = '';
@@ -1316,7 +1339,7 @@
     function renderOrderRowHtml(m) {
       const rowClass = m.status === 'accepted'
         ? 'order-row accepted'
-        : m.status === 'failed'
+        : (m.status === 'failed' || m.status === 'unknown')
           ? 'order-row failed'
           : m.matched
             ? 'order-row matched'
@@ -1325,7 +1348,7 @@
       let actionHtml;
       if (m.status === 'accepted') {
         const latency = m.replyLatencyMs !== null ? `${m.replyLatencyMs}ms` : 'OK';
-        const modeTxt = m.replyMode === 'auto' ? 'Tự động nhận' : 'Nhận thủ công';
+        const modeTxt = m.replyMode === 'auto' ? 'Zalo đã xác nhận gửi tự động' : 'Zalo đã xác nhận gửi thủ công';
         const protoLabel = m.replyProtocol === 'h2' ? 'HTTP/2' : m.replyProtocol === 'h1' ? 'HTTP/1.1' : '';
         const edgeMeta = [];
         if (m.replyEdgeIp) edgeMeta.push(m.replyEdgeIp);
@@ -1337,12 +1360,19 @@
         const decodeTxt = typeof m.decodeMs === 'number' ? ` · Giải mã: ${m.decodeMs}ms` : '';
         const localTxt = m.replyLocalMs !== null ? ` · Xử lý máy: ${m.replyLocalMs}ms` : '';
         const sockTxt = m.replyReusedSocket === true ? ' · Socket nóng' : m.replyReusedSocket === false ? ' · Socket mới' : '';
-        const title = `${modeTxt}${protoTxt}${wsLagTxt}${decodeTxt}${localTxt} · Tổng Zalo: ${latency}${sockTxt}`;
+        const botTxt = m.replyBotAccountId && m.replyBotAccountId !== m.botAccountId
+          ? ` · Tài khoản dự phòng ${m.replyBotAccountId}` : '';
+        const title = `${modeTxt}${botTxt}${protoTxt}${wsLagTxt}${decodeTxt}${localTxt} · Tổng Zalo: ${latency}${sockTxt}`;
         actionHtml = `<span class="accepted-pill" title="${escapeHtml(title)}">✓ ${latency}</span>`;
       } else if (m.status === 'accepting') {
         actionHtml = `<button type="button" class="accept-btn" disabled>Đang gửi…</button>`;
+      } else if (m.status === 'unknown') {
+        actionHtml = `<button type="button" class="accept-btn" disabled>Chưa rõ kết quả</button>`;
+      } else if (m.status === 'failed' && !m.replyCanRetry) {
+        actionHtml = `<button type="button" class="accept-btn" disabled>Không gửi được</button>`;
       } else {
-        actionHtml = `<button type="button" class="accept-btn" data-accept="${m.id}">⚡ Nhận</button>`;
+        const label = m.status === 'failed' ? 'Thử lại' : '⚡ Nhận';
+        actionHtml = `<button type="button" class="accept-btn" data-accept="${m.id}">${label}</button>`;
       }
 
       return `
@@ -1354,7 +1384,7 @@
               <span class="msg-time" data-ts="${m.receivedAt}">· ${shortAge(m.receivedAt)}</span>
             </div>
             <div class="order-text">${highlightContent(m.content, m.matchedKeywords)}</div>
-            ${m.status === 'failed' && m.replyError ? `<div class="order-err">${escapeHtml(m.replyError)}</div>` : ''}
+            ${m.replyError ? `<div class="order-err">${escapeHtml(m.replyError)}</div>` : ''}
           </div>
           <div class="order-action">${actionHtml}</div>
         </article>
@@ -1381,7 +1411,7 @@
           : feedFilter === 'matched'
             ? 'Chưa có đơn mới khớp bộ lọc từ khóa. Bot đang lắng nghe realtime…'
             : feedFilter === 'accepted'
-              ? 'Chưa có đơn nào được nhận.'
+            ? 'Chưa có phản hồi nào được Zalo xác nhận.'
               : 'Chưa nhận được tin nhắn nhóm nào.';
         const cta = online === 0
           ? `<button type="button" class="primary" data-jump="bots">Mở tab Bot</button>`
@@ -1459,22 +1489,37 @@
       }
     }
 
+    function measureOrderPhase(name, started, messageId) {
+      if (performance.getEntriesByName(name, 'measure').length >= 256) performance.clearMeasures(name);
+      performance.measure(name, { start: started, end: performance.now(), detail: { messageId } });
+    }
+
     async function triggerAccept(btn) {
       if (!btn || btn.disabled) return;
       const id = btn.dataset.accept;
+      const userId = currentUser?.id;
+      const started = performance.now();
       btn.disabled = true;
       btn.textContent = '…';
       try {
-        await api(`/api/messages/${id}/accept`, 'POST');
+        const { message } = await api(`/api/messages/${id}/accept`, 'POST');
+        if (currentUser?.id === userId && currentMessages.some(item => item.id === id)) {
+          applyMessageUpdate(message);
+        }
       } catch (err) {
-        if (currentUser) showToast(err.message);
-        renderOrders(true);
+        if (currentUser?.id === userId) {
+          showToast(err.message);
+          renderOrders(true);
+        }
+      } finally {
+        measureOrderPhase('tool-zalo:accept-response', started, id);
       }
     }
 
-    // Fire manual accept immediately on pointerdown (60-120ms faster than waiting for mouseup/click).
+    // Mouse sends immediately. Touch and pen wait for a click so scrolling does not send a reply.
     views.orders.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      orderPointerType = e.pointerType;
+      if (e.button !== 0 || e.pointerType !== 'mouse') return;
       const btn = e.target.closest('button[data-accept]');
       if (!btn) return;
       e.preventDefault();
@@ -1484,33 +1529,54 @@
     views.orders.addEventListener('click', (e) => {
       const jump = e.target.closest('button[data-jump]');
       if (jump) { switchTab(jump.dataset.jump); return; }
-      // Keyboard accessibility (Enter/Space produces click without pointerdown).
-      if (e.detail === 0) {
+      if (e.detail === 0 || (e.pointerType || orderPointerType) !== 'mouse') {
         const btn = e.target.closest('button[data-accept]');
         if (btn) void triggerAccept(btn);
       }
     });
 
-    // Quick Auto toggle right on Orders header
+    function describeAutoScope(settings) {
+      if (!settings.enabled) return 'Bộ lọc đang tắt';
+      const groups = settings.groupIds.length ? `${settings.groupIds.length} nhóm đã chọn` : 'Tất cả nhóm';
+      let keywords = 'Mọi tin qua từ khóa loại trừ';
+      if (settings.includeKeywords.length) {
+        keywords = settings.includeMode === 'all' ? 'Khớp tất cả từ khóa' : 'Khớp bất kỳ từ khóa';
+      }
+      return `${groups} · ${keywords}`;
+    }
+
+    function updateQuickAuto() {
+      quickAutoToggle.disabled = !savedFilter || savingQuickAuto;
+      quickAutoToggle.checked = Boolean(savedFilter?.autoAccept);
+      const scope = savedFilter ? describeAutoScope(savedFilter) : 'Đang tải bộ lọc';
+      quickAutoToggle.closest('.switch').title = scope;
+      quickAutoToggle.setAttribute('aria-label', `Tự động nhận đơn. ${scope}`);
+      quickAutoLabel.textContent = savedFilter?.autoAccept && savedFilter.enabled && !savedFilter.groupIds.length
+        ? 'Auto · Mọi nhóm' : 'Auto';
+    }
+
     quickAutoToggle.addEventListener('change', async () => {
       const nextAuto = quickAutoToggle.checked;
+      savingQuickAuto = true;
       quickAutoToggle.disabled = true;
       try {
         const res = await api('/api/filters', 'PUT', { autoAccept: nextAuto });
+        savedFilter = res.filter;
         filterDraft.autoAccept = res.filter.autoAccept;
         filterAutoToggle.checked = res.filter.autoAccept;
-        showToast(nextAuto ? 'Đã bật Tự động nhận đơn (Auto)' : 'Đã tắt Tự động nhận đơn', true);
+        showToast(nextAuto ? `Đã bật Auto · ${describeAutoScope(savedFilter)}` : 'Đã tắt Tự động nhận đơn', true);
       } catch (err) {
-        quickAutoToggle.checked = !nextAuto;
         if (currentUser) showToast(err.message);
       } finally {
-        quickAutoToggle.disabled = false;
+        savingQuickAuto = false;
+        updateQuickAuto();
       }
     });
 
     function renderGroupList() {
       const selectedSet = new Set(filterDraft.groupIds);
       const allSelected = selectedSet.size === 0;
+      filterAutoScope.textContent = describeAutoScope(filterDraft);
       const knownIds = new Set(currentGroups.map((g) => g.id));
       const mergedGroups = [...currentGroups];
       for (const id of filterDraft.groupIds) {
@@ -1575,8 +1641,9 @@
     /* Render & Handle Tab 2: Keyword Filter Settings */
     function renderFilterForm() {
       filterEnabledToggle.checked = filterDraft.enabled;
-      quickAutoToggle.checked = filterDraft.autoAccept;
+      updateQuickAuto();
       filterAutoToggle.checked = filterDraft.autoAccept;
+      fallbackBotToggle.checked = Boolean(filterDraft.fallbackBot);
       if (document.activeElement !== replyTextInput) {
         replyTextInput.value = filterDraft.replyText;
       }
@@ -1666,8 +1733,9 @@
 
     modeAnyBtn.addEventListener('click', () => { filterDraft.includeMode = 'any'; filterDirty = true; renderFilterForm(); });
     modeAllBtn.addEventListener('click', () => { filterDraft.includeMode = 'all'; filterDirty = true; renderFilterForm(); });
-    filterEnabledToggle.addEventListener('change', () => { filterDraft.enabled = filterEnabledToggle.checked; filterDirty = true; });
+    filterEnabledToggle.addEventListener('change', () => { filterDraft.enabled = filterEnabledToggle.checked; filterDirty = true; filterAutoScope.textContent = describeAutoScope(filterDraft); });
     filterAutoToggle.addEventListener('change', () => { filterDraft.autoAccept = filterAutoToggle.checked; filterDirty = true; });
+    fallbackBotToggle.addEventListener('change', () => { filterDraft.fallbackBot = fallbackBotToggle.checked; filterDirty = true; });
     replyTextInput.addEventListener('input', () => { filterDraft.replyText = replyTextInput.value; filterDirty = true; });
 
     refreshGroupsBtn.addEventListener('click', async () => {
@@ -1694,6 +1762,7 @@
           replyText: replyTextInput.value.trim(),
         };
         const res = await api('/api/filters', 'PUT', payload);
+        savedFilter = res.filter;
         filterDraft = res.filter;
         filterDirty = false;
         renderFilterForm();
@@ -1871,7 +1940,8 @@
         try {
           const incoming = JSON.parse(event.data).filter;
           if (!incoming) return;
-          quickAutoToggle.checked = incoming.autoAccept;
+          savedFilter = incoming;
+          updateQuickAuto();
           if (!filterDirty) {
             filterDraft = incoming;
             renderFilterForm();
@@ -1886,9 +1956,19 @@
         } catch { /* ignore */ }
       });
       es.addEventListener('msg_add', (event) => {
+        const started = performance.now();
         try {
           const msg = JSON.parse(event.data).message;
-          if (msg) applyMessageAdd(msg);
+          if (!msg) return;
+          applyMessageAdd(msg);
+          if (activeTab === 'orders' && document.visibilityState === 'visible' &&
+              views.orders.querySelector(`button[data-accept="${CSS.escape(msg.id)}"]`)) {
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+              if (activeTab === 'orders' && document.visibilityState === 'visible') {
+                measureOrderPhase('tool-zalo:order-visible', started, msg.id);
+              }
+            }));
+          }
         } catch { /* ignore */ }
       });
       es.addEventListener('msg_update', (event) => {

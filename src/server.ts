@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { AuthError, AuthStore } from './auth-store.js';
 import { BotPool, PoolError } from './bot-pool.js';
@@ -218,6 +219,8 @@ export function createLocalServer(
   const htmlPath = fileURLToPath(new URL('../public/index.html', import.meta.url));
   const indexHtml = readFileSync(htmlPath);
   const sseClients = new Map<ServerResponse, SseClient>();
+  const loopDelay = monitorEventLoopDelay({ resolution: 10 });
+  loopDelay.enable();
 
   const pushToUser = (userId: string, event: string, data: unknown) => {
     if (sseClients.size === 0) return;
@@ -349,7 +352,7 @@ export function createLocalServer(
           return;
         }
         const body = await readJsonBody(req);
-        const { user, token, isFirstUser } = auth.register({
+        const { user, token, isFirstUser } = await auth.register({
           phone: body.phone,
           password: body.password,
           displayName: body.displayName,
@@ -373,7 +376,7 @@ export function createLocalServer(
           return;
         }
         const body = await readJsonBody(req);
-        const { user, token } = auth.login({
+        const { user, token } = await auth.login({
           phone: body.phone,
           password: body.password,
         });
@@ -382,7 +385,7 @@ export function createLocalServer(
       }
 
       if (method === 'POST' && path === '/api/auth/logout') {
-        auth.logout(readSessionToken(req));
+        await auth.logout(readSessionToken(req));
         sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie(secureCookie) });
         return;
       }
@@ -425,6 +428,19 @@ export function createLocalServer(
         return;
       }
 
+      if (method === 'GET' && path === '/api/reply-stats') {
+        sendJson(res, 200, {
+          ...messages.replyStats(user.id),
+          eventLoopDelayMs: loopDelay.count === 0 ? null : {
+            count: loopDelay.count,
+            p50: loopDelay.percentile(50) / 1e6,
+            p95: loopDelay.percentile(95) / 1e6,
+            p99: loopDelay.percentile(99) / 1e6,
+          },
+        });
+        return;
+      }
+
       if (method === 'DELETE' && path === '/api/messages') {
         messages.clear(user.id);
         sendJson(res, 200, { ok: true });
@@ -433,6 +449,7 @@ export function createLocalServer(
 
       const acceptMatch = /^\/api\/messages\/([a-f0-9-]{36})\/accept$/i.exec(path);
       if (method === 'POST' && acceptMatch) {
+        const started = performance.now();
         const hasBody =
           Boolean(req.headers['transfer-encoding']) ||
           (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
@@ -442,7 +459,7 @@ export function createLocalServer(
             })()
           : undefined;
         const message = await messages.accept(user.id, acceptMatch[1]!, await overrideText);
-        sendJson(res, 200, { message });
+        sendJson(res, 200, { message }, { 'Server-Timing': `accept;dur=${(performance.now() - started).toFixed(2)}` });
         return;
       }
 
@@ -454,7 +471,7 @@ export function createLocalServer(
 
       if (method === 'PUT' && path === '/api/filters') {
         const body = await readJsonBody(req);
-        const filter = filters.update(user.id, body as Partial<FilterSettings>);
+        const filter = await filters.update(user.id, body as Partial<FilterSettings>);
         messages.reevaluateUserMessages(user.id);
         pushToUser(user.id, 'filter', { filter });
         sendJson(res, 200, { filter });
@@ -548,9 +565,10 @@ export function createLocalServer(
       });
     });
 
-  const close = () =>
-    new Promise<void>((resolve) => {
+  const close = async () => {
+    await new Promise<void>((resolve) => {
       clearInterval(keepAliveTimer);
+      loopDelay.disable();
       unsubBots();
       unsubMessages();
       for (const client of sseClients.keys()) {
@@ -564,6 +582,8 @@ export function createLocalServer(
       server.close(() => resolve());
       server.closeAllConnections();
     });
+    await Promise.all([auth.flush(), filters.flush()]);
+  };
 
   return { server, listen, close };
 }

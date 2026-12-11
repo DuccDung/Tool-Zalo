@@ -1,7 +1,9 @@
+import { performance } from 'node:perf_hooks';
 import { LoginQRCallbackEventType, ThreadType, Zalo } from 'zca-js';
 import type { API, Credentials, Message } from 'zca-js';
 import { FastGroupSender } from './fast-transport.js';
 import { FastZaloListener } from './fast-ws-listener.js';
+import { canQuoteReply, ReplyFailure } from './types.js';
 import type {
   IncomingMessage,
   LoginCallbacks,
@@ -158,21 +160,22 @@ class ZcaLiveSession implements ZaloLiveSession {
     return String(result.message.msgId);
   }
 
-  async replyMessage(target: ReplyTarget, text: string, quote = true, mention = false): Promise<ReplyReceipt> {
+  async replyMessage(
+    target: ReplyTarget, text: string, quote = true, mention = false, deadline = Infinity,
+  ): Promise<ReplyReceipt> {
+    if (performance.now() >= deadline) {
+      throw new ReplyFailure('retryable', 'Hết thời gian chuyển kết nối gửi phản hồi.');
+    }
     const cleanText = text.trim();
     if (!cleanText) {
-      throw new Error('Nội dung câu trả lời không được để trống.');
+      throw new ReplyFailure('rejected', 'Nội dung câu trả lời không được để trống.');
+    }
+    if (target.isGroup && quote && !canQuoteReply(target)) {
+      throw new ReplyFailure('rejected', 'Tin gốc thiếu dữ liệu để gửi phản hồi có trích dẫn.');
     }
     // Use direct hot-socket native-AES fast path for group replies.
     if (target.isGroup && this.fastSender) {
-      const fast = await this.fastSender.sendGroupReply(target, cleanText, quote, mention);
-      return {
-        msgId: fast.msgId,
-        reusedSocket: fast.reusedSocket,
-        protocol: fast.protocol,
-        edgeIp: fast.edgeIp,
-        pingRttMs: fast.pingRttMs,
-      };
+      return this.fastSender.sendGroupReply(target, cleanText, quote, mention, deadline);
     }
     const threadType = target.isGroup ? ThreadType.Group : ThreadType.User;
     let payload: Parameters<API['sendMessage']>[0];

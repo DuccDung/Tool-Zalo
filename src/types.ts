@@ -95,6 +95,32 @@ export interface ReplyReceipt {
   protocol?: 'h2' | 'h1';
   edgeIp?: string;
   pingRttMs?: number | null;
+  attempts?: ReplyAttempt[];
+  prepareMs?: number;
+}
+
+export interface ReplyAttempt {
+  protocol: 'h2' | 'h1';
+  edge: string;
+  reusedSocket: boolean;
+  responseHeadersMs: number | null;
+  totalMs: number;
+  outcome: 'confirmed' | 'retryable' | 'rejected' | 'unknown';
+}
+
+export class ReplyFailure extends Error {
+  attempts?: ReplyAttempt[];
+  prepareMs?: number;
+
+  constructor(readonly outcome: Exclude<ReplyAttempt['outcome'], 'confirmed'>, message: string) {
+    super(message);
+  }
+}
+
+export function canQuoteReply(target: ReplyTarget): boolean {
+  const quote = target.quote;
+  return Boolean(quote && typeof quote.content === 'string' && quote.msgId && quote.cliMsgId &&
+    quote.uidFrom && quote.msgType !== 'group.poll');
 }
 
 export interface ZaloLiveSession {
@@ -106,7 +132,7 @@ export interface ZaloLiveSession {
   exportSession(): SavedSession;
   listGroups(): Promise<ZaloGroup[]>;
   sendText(threadId: string, text: string, isGroup: boolean): Promise<string>;
-  replyMessage(target: ReplyTarget, text: string, quote?: boolean, mention?: boolean): Promise<ReplyReceipt>;
+  replyMessage(target: ReplyTarget, text: string, quote?: boolean, mention?: boolean, deadline?: number): Promise<ReplyReceipt>;
 }
 
 export interface LoginCallbacks {
@@ -138,9 +164,10 @@ export interface FilterSettings {
   replyText: string;
   quoteAndMention: boolean;
   autoAccept: boolean;
+  fallbackBot: boolean;
 }
 
-export type FeedMessageStatus = 'new' | 'accepting' | 'accepted' | 'failed';
+export type FeedMessageStatus = 'new' | 'accepting' | 'accepted' | 'failed' | 'unknown';
 
 export interface FeedMessage {
   id: string;
@@ -160,6 +187,7 @@ export interface FeedMessage {
   excludedBy: string | null;
   status: FeedMessageStatus;
   replyMode: 'manual' | 'auto' | null;
+  replyBotAccountId: string | null;
   replyLatencyMs: number | null;
   replyLocalMs: number | null;
   decodeMs: number | null;
@@ -168,6 +196,9 @@ export interface FeedMessage {
   replyEdgeIp: string | null;
   replyPingMs: number | null;
   replyReusedSocket: boolean | null;
+  replyAttempts: ReplyAttempt[];
+  replyPrepareMs: number | null;
+  replyCanRetry: boolean;
   replyTextUsed: string | null;
   replyError: string | null;
   repliedAt: number | null;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { createSecureServer as createH2SecureServer, type Http2Session } from 'node:http2';
-import { createServer as createHttpsServer } from 'node:https';
+import { createServer as createHttpsServer, type Agent as HttpsAgent } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
@@ -260,9 +260,11 @@ describe('FastGroupSender native AES parity & speed', () => {
   it('automatically falls back to HTTP/1.1 with quote-only payload when endpoint does not support HTTP/2', async () => {
     const { cert, key } = makeSelfSignedCert();
     const keyBuf = randomBytes(32);
+    let warmups = 0;
 
     const srv = createHttpsServer({ cert, key }, (req, res) => {
       if (req.method === 'GET' && req.url === '/') {
+        warmups++;
         res.writeHead(404, { Connection: 'keep-alive' });
         res.end('ok');
         return;
@@ -301,8 +303,12 @@ describe('FastGroupSender native AES parity & speed', () => {
     });
 
     try {
+      sender.startWarmup();
+      const agent = Reflect.get(sender, 'agent') as HttpsAgent;
+      await waitFor(() => warmups >= 2 && Object.values(agent.freeSockets).some((sockets) => sockets.length > 0));
       const receipt = await sender.sendGroupReply(makeTarget('2001'), 'ok', true, false);
       assert.equal(receipt.protocol, 'h1');
+      assert.equal(receipt.reusedSocket, true);
       assert.equal(receipt.msgId, 'h1-msg-1');
     } finally {
       sender.stop();
@@ -344,6 +350,7 @@ describe('FastGroupSender native AES parity & speed', () => {
     let hitsB = 0;
     let blockEdge: 'A' | 'B' | null = null;
     let refuseFirstStream = false;
+    let disconnectAfterPost = false;
 
     const makeServer = (
       label: 'A' | 'B',
@@ -374,6 +381,11 @@ describe('FastGroupSender native AES parity & speed', () => {
           const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as { message: string; qmsgId?: string };
           assert.equal(decoded.message, 'ok');
           assert.equal(decoded.qmsgId, '999');
+          if (disconnectAfterPost) {
+            disconnectAfterPost = false;
+            stream.close(8); // CANCEL after the server has received the POST.
+            return;
+          }
           const inner = fastEncodeAes(keyBuf, JSON.stringify({ error_code: 0, data: { msgId: `dual-${label}-${Date.now()}` } }));
           stream.respond({ ':status': 200, 'content-type': 'application/json' });
           stream.end(JSON.stringify({ error_code: 0, data: inner }));
@@ -445,6 +457,22 @@ describe('FastGroupSender native AES parity & speed', () => {
       assert.equal(r3.reusedSocket, true);
       assert.equal(refuseFirstStream, false);
       assert.equal(hitsA + hitsB, beforeTotal + 1); // Exactly 1 accepted message, never duplicated!
+      assert.deepEqual(r3.attempts?.map((attempt) => attempt.outcome), ['retryable', 'confirmed']);
+
+      const beforeDisconnect = hitsA + hitsB;
+      disconnectAfterPost = true;
+      await assert.rejects(sender.sendGroupReply(makeTarget('3004'), 'ok'), (error: unknown) => {
+        const failure = error as { outcome: string; attempts: Array<{ outcome: string }> };
+        assert.equal(failure.outcome, 'unknown');
+        assert.deepEqual(failure.attempts.map((attempt) => attempt.outcome), ['unknown']);
+        return true;
+      });
+      assert.equal(hitsA + hitsB, beforeDisconnect + 1);
+
+      const target = makeTarget('3005');
+      target.quote.cliMsgId = '';
+      await assert.rejects(sender.sendGroupReply(target, 'ok'), { outcome: 'rejected' });
+      assert.equal(hitsA + hitsB, beforeDisconnect + 1);
     } finally {
       sender.stop();
       for (const s of sessionsA) s.destroy();

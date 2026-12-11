@@ -1,6 +1,7 @@
-import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { atomicWrite, WriteQueue } from './atomic-write.js';
 import type { AuthUser } from './types.js';
 
 export class AuthError extends Error {
@@ -41,32 +42,21 @@ interface SessionsFile {
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_SESSIONS_PER_USER = 10;
 
-function atomicWrite(targetFile: string, content: string): void {
-  const tempFile = `${targetFile}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tempFile, content, { mode: 0o600, flag: 'wx', flush: true });
-    renameSync(tempFile, targetFile);
-  } finally {
-    if (existsSync(tempFile)) {
-      try {
-        unlinkSync(tempFile);
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
+function derivePassword(password: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, 64, (error, key) => {
+      if (error) reject(error);
+      else resolve(key);
+    });
+  });
 }
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function hashPassword(password: string, saltHex: string): string {
-  return scryptSync(password, saltHex, 64).toString('hex');
-}
-
-function verifyPassword(password: string, saltHex: string, expectedHex: string): boolean {
-  const actual = Buffer.from(hashPassword(password, saltHex), 'hex');
+async function verifyPassword(password: string, saltHex: string, expectedHex: string): Promise<boolean> {
+  const actual = await derivePassword(password, saltHex);
   const expected = Buffer.from(expectedHex, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
@@ -110,7 +100,7 @@ export class AuthStore {
   readonly sessionsFile: string;
   private readonly usersById = new Map<string, UserRecord>();
   private readonly usersByPhone = new Map<string, UserRecord>();
-  private readonly sessions = new Map<string, StoredSession>();
+  private sessions = new Map<string, StoredSession>();
 
   constructor(dataDir: string) {
     const dir = resolve(dataDir);
@@ -149,10 +139,7 @@ export class AuthStore {
     }
   }
 
-  private saveUsers(): void {
-    const payload: UsersFile = { version: 1, users: [...this.usersById.values()] };
-    atomicWrite(this.usersFile, JSON.stringify(payload, null, 2));
-  }
+  private readonly writes = new WriteQueue();
 
   private loadSessions(): void {
     if (!existsSync(this.sessionsFile)) return;
@@ -177,33 +164,33 @@ export class AuthStore {
     }
   }
 
-  private saveSessions(): void {
-    const now = Date.now();
-    for (const [hash, s] of this.sessions) {
-      if (s.expiresAt <= now) this.sessions.delete(hash);
-    }
-    const payload: SessionsFile = { version: 1, sessions: [...this.sessions.values()] };
-    atomicWrite(this.sessionsFile, JSON.stringify(payload));
+  private saveSessions(sessions: Map<string, StoredSession>): Promise<void> {
+    const payload: SessionsFile = { version: 1, sessions: [...sessions.values()] };
+    return atomicWrite(this.sessionsFile, JSON.stringify(payload));
   }
 
-  private issueToken(userId: string): string {
+  private activeSessions(): Map<string, StoredSession> {
+    const now = Date.now();
+    return new Map([...this.sessions].filter(([, session]) => session.expiresAt > now));
+  }
+
+  private issueToken(userId: string, sessions: Map<string, StoredSession>): string {
     // Cap concurrent sessions per user to keep the file tiny.
-    const existing = [...this.sessions.values()]
+    const existing = [...sessions.values()]
       .filter((s) => s.userId === userId)
       .sort((a, b) => a.expiresAt - b.expiresAt);
     while (existing.length >= MAX_SESSIONS_PER_USER) {
       const oldest = existing.shift();
-      if (oldest) this.sessions.delete(oldest.tokenHash);
+      if (oldest) sessions.delete(oldest.tokenHash);
     }
 
     const token = randomBytes(32).toString('base64url');
     const tokenHash = sha256(token);
-    this.sessions.set(tokenHash, {
+    sessions.set(tokenHash, {
       tokenHash,
       userId,
       expiresAt: Date.now() + SESSION_TTL_MS,
     });
-    this.saveSessions();
     return token;
   }
 
@@ -211,11 +198,11 @@ export class AuthStore {
     return this.usersById.size;
   }
 
-  register(input: {
+  async register(input: {
     phone: unknown;
     password: unknown;
     displayName?: unknown;
-  }): { user: AuthUser; token: string; isFirstUser: boolean } {
+  }): Promise<{ user: AuthUser; token: string; isFirstUser: boolean }> {
     const phone = normalizePhone(input.phone);
     const password = validatePassword(input.password);
     const rawName = typeof input.displayName === 'string' ? input.displayName.trim().slice(0, 60) : '';
@@ -225,34 +212,48 @@ export class AuthStore {
       throw new AuthError(409, 'Số điện thoại này đã được đăng ký.');
     }
 
-    const isFirstUser = this.usersById.size === 0;
     const salt = randomBytes(16).toString('hex');
     const record: UserRecord = {
       id: randomUUID(),
       phone,
       displayName,
       passwordSalt: salt,
-      passwordHash: hashPassword(password, salt),
+      passwordHash: (await derivePassword(password, salt)).toString('hex'),
       createdAt: new Date().toISOString(),
     };
 
-    this.usersById.set(record.id, record);
-    this.usersByPhone.set(record.phone, record);
-    this.saveUsers();
-
-    const token = this.issueToken(record.id);
-    return { user: toAuthUser(record), token, isFirstUser };
+    return this.writes.run(async () => {
+      if (this.usersByPhone.has(phone)) {
+        throw new AuthError(409, 'Số điện thoại này đã được đăng ký.');
+      }
+      const isFirstUser = this.usersById.size === 0;
+      const sessions = this.activeSessions();
+      const token = this.issueToken(record.id, sessions);
+      const users: UsersFile = { version: 1, users: [...this.usersById.values(), record] };
+      // An interrupted registration leaves at most a session for a user that does not exist.
+      await this.saveSessions(sessions);
+      await atomicWrite(this.usersFile, JSON.stringify(users, null, 2));
+      this.usersById.set(record.id, record);
+      this.usersByPhone.set(record.phone, record);
+      this.sessions = sessions;
+      return { user: toAuthUser(record), token, isFirstUser };
+    });
   }
 
-  login(input: { phone: unknown; password: unknown }): { user: AuthUser; token: string } {
+  async login(input: { phone: unknown; password: unknown }): Promise<{ user: AuthUser; token: string }> {
     const phone = normalizePhone(input.phone);
     const password = typeof input.password === 'string' ? input.password : '';
     const record = this.usersByPhone.get(phone);
-    if (!record || !password || !verifyPassword(password, record.passwordSalt, record.passwordHash)) {
+    if (!record || !password || !await verifyPassword(password, record.passwordSalt, record.passwordHash)) {
       throw new AuthError(401, 'Số điện thoại hoặc mật khẩu không đúng.');
     }
-    const token = this.issueToken(record.id);
-    return { user: toAuthUser(record), token };
+    return this.writes.run(async () => {
+      const sessions = this.activeSessions();
+      const token = this.issueToken(record.id, sessions);
+      await this.saveSessions(sessions);
+      this.sessions = sessions;
+      return { user: toAuthUser(record), token };
+    });
   }
 
   authenticate(token: string | undefined): AuthUser | null {
@@ -261,18 +262,24 @@ export class AuthStore {
     const session = this.sessions.get(tokenHash);
     if (!session) return null;
     if (session.expiresAt <= Date.now()) {
-      this.sessions.delete(tokenHash);
       return null;
     }
     const record = this.usersById.get(session.userId);
     return record ? toAuthUser(record) : null;
   }
 
-  logout(token: string | undefined): void {
+  async logout(token: string | undefined): Promise<void> {
     if (!token) return;
     const tokenHash = sha256(token);
-    if (this.sessions.delete(tokenHash)) {
-      this.saveSessions();
-    }
+    await this.writes.run(async () => {
+      const sessions = this.activeSessions();
+      if (!sessions.delete(tokenHash)) return;
+      await this.saveSessions(sessions);
+      this.sessions = sessions;
+    });
+  }
+
+  flush(): Promise<void> {
+    return this.writes.flush();
   }
 }

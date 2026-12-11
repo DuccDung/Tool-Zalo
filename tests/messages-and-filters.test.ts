@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -10,6 +10,7 @@ import { collectFilterDetails, compileFilter, evaluateFilter, fastMatchFilter } 
 import { MessageHub } from '../src/message-hub.js';
 import { createLocalServer } from '../src/server.js';
 import { SessionStore } from '../src/session-store.js';
+import { ReplyFailure } from '../src/types.js';
 import type {
   IncomingMessage,
   LoginCallbacks,
@@ -37,7 +38,8 @@ class MockLiveSession implements ZaloLiveSession {
   readonly displayName: string;
   private events?: SessionEvents;
   replied: Array<{ target: ReplyTarget; text: string; quote: boolean; mention: boolean }> = [];
-  failNextReply = false;
+  loseNextConfirmation = false;
+  refuseNextReply = false;
 
   constructor(
     private readonly saved: SavedSession,
@@ -73,11 +75,15 @@ class MockLiveSession implements ZaloLiveSession {
   }
 
   async replyMessage(target: ReplyTarget, text: string, quote = true, mention = false) {
-    if (this.failNextReply) {
-      this.failNextReply = false;
-      throw new Error('Zalo timeout');
+    if (this.refuseNextReply) {
+      this.refuseNextReply = false;
+      throw new ReplyFailure('retryable', 'Stream chưa được xử lý.');
     }
     this.replied.push({ target, text, quote, mention });
+    if (this.loseNextConfirmation) {
+      this.loseNextConfirmation = false;
+      throw new Error('Zalo timeout');
+    }
     return {
       msgId: `reply-${this.replied.length}`,
       reusedSocket: true,
@@ -197,10 +203,10 @@ describe('KeywordMatcher & FilterStore', () => {
     assert.deepEqual(mAll.matchedKeywords, ['Bắc Giang', '300k']);
   });
 
-  it('persists per-user filter settings across restarts', () => {
+  it('persists per-user filter settings across restarts', async () => {
     const dir = createTempDir();
     const store1 = new FilterStore(dir);
-    const saved = store1.update('user-1', {
+    const saved = await store1.update('user-1', {
       groupIds: ['1001', '1002'],
       includeKeywords: ['Hà Nội', 'hà nội', 'Nội Bài'],
       excludeKeywords: ['chốt'],
@@ -213,6 +219,22 @@ describe('KeywordMatcher & FilterStore', () => {
     const store2 = new FilterStore(dir);
     assert.deepEqual(store2.get('user-1'), saved);
     assert.equal(store2.get('user-2').autoAccept, false);
+  });
+
+  it('publishes only saved filters and composes concurrent patches in order', async () => {
+    const dir = createTempDir();
+    const store = new FilterStore(dir);
+    mkdirSync(store.file);
+    await assert.rejects(store.update('user-1', { autoAccept: true }));
+    assert.equal(store.peek('user-1').autoAccept, false);
+    rmdirSync(store.file);
+    await Promise.all([
+      store.update('user-1', { includeKeywords: ['Hà Nội'] }),
+      store.update('user-1', { autoAccept: true }),
+    ]);
+    const saved = new FilterStore(dir).get('user-1');
+    assert.deepEqual(saved.includeKeywords, ['Hà Nội']);
+    assert.equal(saved.autoAccept, true);
   });
 
   it('fastMatchFilter matches evaluateFilter even with regex metacharacters and NFD Vietnamese accents', () => {
@@ -345,6 +367,7 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
         headers: { Cookie: cookieA },
       });
       assert.equal(accRes.status, 200);
+      assert.match(accRes.headers.get('server-timing') ?? '', /^accept;dur=\d/);
       const { message: accepted } = (await accRes.json()) as {
         message: { status: string; replyLatencyMs: number; replyMode: string };
       };
@@ -365,11 +388,13 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(s1.replied.length, 1);
 
       // Enable Auto mode -> next matching order replies automatically straight from RAM!
+      s1.emitGroupText('1001', 'old-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang');
       await fetch(`${base}/api/filters`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Cookie: cookieA },
         body: JSON.stringify({ autoAccept: true }),
       });
+      assert.equal(s1.replied.length, 1);
 
       s1.emitGroupText('1001', 'msg-200', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 450k');
       await waitFor(() => s1.replied.length === 2);
@@ -382,6 +407,55 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       const autoMsg = listAfterAuto.messages.find((m) => m.msgId === 'msg-200')!;
       assert.equal(autoMsg.status, 'accepted');
       assert.equal(autoMsg.replyMode, 'auto');
+
+      const patch = await fetch(`${base}/api/filters`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+        body: JSON.stringify({ excludeKeywords: ['đã nhận'], fallbackBot: true }),
+      });
+      assert.equal(patch.status, 200);
+      s1.emitGroupText('1001', 'long-order', 'driver-88', 'Lê Minh',
+        `2 khách đi Bắc Giang ${' '.repeat(2050)}đã nhận`);
+      const afterLong = await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json();
+      const longOrder = afterLong.messages.find((m: { msgId: string }) => m.msgId === 'long-order');
+      assert.equal(longOrder?.matched, false);
+      assert.equal(longOrder?.content.length, 2000);
+      assert.equal(s1.replied.length, 2);
+
+      s1.loseNextConfirmation = true;
+      s1.emitGroupText('1001', 'unknown-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
+      s2.emitGroupText('1001', 'unknown-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
+      const afterTimeout = await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json();
+      const unknown = afterTimeout.messages.find((m: { msgId: string }) => m.msgId === 'unknown-order');
+      assert.equal(unknown.status, 'unknown');
+      assert.equal(unknown.replyCanRetry, false);
+      const retry = await fetch(`${base}/api/messages/${unknown.id}/accept`, {
+        method: 'POST',
+        headers: { Cookie: cookieA },
+      });
+      assert.equal((await retry.json()).message.status, 'unknown');
+      assert.equal(s1.replied.length, 3);
+      assert.equal(s2.replied.length, 0);
+
+      s1.refuseNextReply = true;
+      s1.emitGroupText('1001', 'fallback-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
+      s2.emitGroupText('1001', 'fallback-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
+      await waitFor(() => s2.replied.length === 1);
+      const afterFallback = await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json();
+      const fallback = afterFallback.messages.find((m: { msgId: string }) => m.msgId === 'fallback-order');
+      assert.equal(fallback.status, 'accepted');
+      assert.equal(fallback.replyBotAccountId, s2.accountId);
+      assert.equal(s1.replied.length, 3);
+      assert.equal(s2.replied[0]?.target.quote.msgId, 'fallback-order');
+
+      const stats = await (await fetch(`${base}/api/reply-stats`, { headers: { Cookie: cookieA } })).json();
+      assert.equal(stats.auto.count, 3);
+      assert.equal(stats.auto.confirmed, 2);
+      assert.equal(stats.auto.unknown, 1);
+      assert.equal(stats.auto.backupUsed, 1);
+      assert.equal(stats.manual.count, 1);
+      const otherStats = await (await fetch(`${base}/api/reply-stats`, { headers: { Cookie: cookieB } })).json();
+      assert.equal(otherStats.auto.count, 0);
     } finally {
       pool.shutdown();
       await localServer.close();
@@ -484,9 +558,10 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
         headers: { Cookie: cookie },
       });
       assert.equal(acc.status, 200);
-      await waitFor(() => receivedEvents.some((e) => e.event === 'msg_update'));
-      const updEvent = receivedEvents.find((e) => e.event === 'msg_update')!;
-      const updatedMsg = updEvent.data.message as {
+      await waitFor(() => receivedEvents.filter((e) => e.event === 'msg_update').length >= 2);
+      const [pendingEvent, updEvent] = receivedEvents.filter((e) => e.event === 'msg_update');
+      assert.equal((pendingEvent!.data.message as { status: string }).status, 'accepting');
+      const updatedMsg = updEvent!.data.message as {
         id: string;
         status: string;
         replyProtocol: string;
