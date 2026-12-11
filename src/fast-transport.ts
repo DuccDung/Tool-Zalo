@@ -27,6 +27,8 @@ const H2_COLD_RETRY_DELAYS_MS = [500, 1_500, 5_000, 15_000];
 
 const H2_RECONNECT_READY_MS = 50;
 const H2_SETUP_TIMEOUT_MS = 5_000;
+const H2_RESPONSE_MAX_AGE_MS = 60_000;
+const H2_ROUTE_SWITCH_MARGIN_MS = 2;
 const H1_FALLBACK_WARMUP_DELAY_MS = 150;
 
 interface DnsCacheEntry {
@@ -413,13 +415,19 @@ interface H2Slot {
   cachedTlsSession?: Buffer;
   lastPingRttMs: number | null;
   emaPingMs: number | null;
-  emaResponseMs: number | null;
+  responseLatency: H2ResponseLatency | null;
   inFlight: number;
   readyTimer?: NodeJS.Timeout;
   pingTimer?: NodeJS.Timeout;
   pingInitTimer?: NodeJS.Timeout;
   reconnectTimer?: NodeJS.Timeout;
   reconnectImmediate?: NodeJS.Immediate;
+}
+
+interface H2ResponseLatency {
+  averageMs: number;
+  sampledAt: number;
+  count: number;
 }
 
 /**
@@ -450,6 +458,8 @@ export class FastGroupSender {
   private h2QuoteHeaders: OutgoingHttpHeaders;
 
   private readonly slots: H2Slot[] = [];
+  private preferredH2Slot?: H2Slot;
+  private nextH2TrialAt = 0;
   private readonly h2Sessions = new Set<ClientHttp2Session>();
   private readonly lastGoawayStream = new WeakMap<ClientHttp2Session, number>();
   private readonly h2Disabled: boolean;
@@ -538,7 +548,7 @@ export class FastGroupSender {
       reconnectAttempt: 0,
       lastPingRttMs: null,
       emaPingMs: null,
-      emaResponseMs: null,
+      responseLatency: null,
       inFlight: 0,
     };
   }
@@ -820,7 +830,7 @@ export class FastGroupSender {
     slot.ready = false;
     slot.lastPingRttMs = null;
     slot.emaPingMs = null;
-    slot.emaResponseMs = null;
+    slot.responseLatency = null;
     const setupTimer = setTimeout(() => session.destroy(), H2_SETUP_TIMEOUT_MS);
     setupTimer.unref();
 
@@ -965,19 +975,46 @@ export class FastGroupSender {
   }
 
   private pickBestH2Slot(excludeIndex?: number): H2Slot | null {
-    let bestReady: H2Slot | null = null;
-    let bestScore = Infinity;
-
-    for (const slot of this.slots) {
-      if (slot.index === excludeIndex) continue;
-      if (!this.isSlotReady(slot)) continue;
-      const score = (slot.emaResponseMs ?? slot.emaPingMs ?? 15) + slot.inFlight * 2;
-      if (score < bestScore) {
-        bestScore = score;
-        bestReady = slot;
-      }
+    const first = this.slots[0];
+    const second = this.slots[1];
+    if (!first || first.index === excludeIndex || !this.isSlotReady(first)) {
+      return second && second.index !== excludeIndex && this.isSlotReady(second) ? second : null;
     }
-    return bestReady;
+    if (!second || second.index === excludeIndex || !this.isSlotReady(second)) return first;
+
+    const now = performance.now();
+    const recent = (slot: H2Slot) => {
+      const latency = slot.responseLatency;
+      return latency && now - latency.sampledAt < H2_RESPONSE_MAX_AGE_MS ? latency : null;
+    };
+    const firstResponse = recent(first);
+    const secondResponse = recent(second);
+    if (firstResponse && !secondResponse) {
+      return this.chooseWithStandby(first, firstResponse, second, now);
+    }
+    if (secondResponse && !firstResponse) {
+      return this.chooseWithStandby(second, secondResponse, first, now);
+    }
+
+    // Compare response times with response times, and PINGs with PINGs.
+    const firstScore = (firstResponse?.averageMs ?? first.emaPingMs ?? 15) + first.inFlight * 2;
+    const secondScore = (secondResponse?.averageMs ?? second.emaPingMs ?? 15) + second.inFlight * 2;
+    if (this.preferredH2Slot && Math.abs(firstScore - secondScore) <= H2_ROUTE_SWITCH_MARGIN_MS) {
+      return this.preferredH2Slot;
+    }
+    this.preferredH2Slot = firstScore <= secondScore ? first : second;
+    return this.preferredH2Slot;
+  }
+
+  private chooseWithStandby(primary: H2Slot, response: H2ResponseLatency, standby: H2Slot, now: number): H2Slot {
+    this.preferredH2Slot = primary;
+    // Refresh an idle route with one real reply. The PING is a guard against a clearly slower connection.
+    if (now >= this.nextH2TrialAt && standby.inFlight === 0 && standby.emaPingMs !== null &&
+        standby.emaPingMs <= response.averageMs + H2_ROUTE_SWITCH_MARGIN_MS) {
+      this.nextH2TrialAt = now + H2_RESPONSE_MAX_AGE_MS;
+      return standby;
+    }
+    return primary;
   }
 
   private startH1Warmup(): void {
@@ -1127,7 +1164,7 @@ export class FastGroupSender {
       const edge = slot.edgeLabel;
       slot.inFlight++;
 
-      const done = (err: Error | null, value?: FastSendResult) => {
+      const done = (err: Error | null, value?: FastSendResult, retryReason?: ReplyAttempt['retryReason']) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
@@ -1136,11 +1173,18 @@ export class FastGroupSender {
         attempts.push({
           protocol: 'h2', edge, reusedSocket: true, responseHeadersMs,
           totalMs: performance.now() - started, outcome: failure ? failure.outcome : 'confirmed',
+          retryReason,
         });
         if (value && responseHeadersMs !== null && slot.session === session) {
-          slot.emaResponseMs = slot.emaResponseMs === null
-            ? responseHeadersMs
-            : slot.emaResponseMs * 0.8 + responseHeadersMs * 0.2;
+          const sampledAt = started + responseHeadersMs;
+          const previous = slot.responseLatency;
+          if (!previous || sampledAt - previous.sampledAt >= H2_RESPONSE_MAX_AGE_MS) {
+            slot.responseLatency = { averageMs: responseHeadersMs, sampledAt, count: 1 };
+          } else if (sampledAt >= previous.sampledAt) {
+            const count = previous.count + 1;
+            const averageMs = previous.averageMs + (responseHeadersMs - previous.averageMs) / Math.min(count, 5);
+            slot.responseLatency = { averageMs, sampledAt, count };
+          }
         }
         if (failure) reject(failure);
         else resolve(value!);
@@ -1155,7 +1199,7 @@ export class FastGroupSender {
         };
         stream = session.request(headers, { endStream: false });
       } catch (err) {
-        done(new ReplyFailure('retryable', err instanceof Error ? err.message : String(err)));
+        done(new ReplyFailure('retryable', err instanceof Error ? err.message : String(err)), undefined, 'h2-request-error');
         return;
       }
 
@@ -1196,13 +1240,18 @@ export class FastGroupSender {
 
       const interrupted = () => {
         const last = this.lastGoawayStream.get(session);
-        const unprocessed = responseHeadersMs === null &&
-          (stream.rstCode === http2Constants.NGHTTP2_REFUSED_STREAM ||
-            (last !== undefined && stream.id !== undefined && stream.id > last));
+        let retryReason: ReplyAttempt['retryReason'];
+        if (responseHeadersMs === null) {
+          if (stream.rstCode === http2Constants.NGHTTP2_REFUSED_STREAM) {
+            retryReason = 'h2-refused-stream';
+          } else if (last !== undefined && stream.id !== undefined && stream.id > last) {
+            retryReason = 'h2-goaway';
+          }
+        }
         done(new ReplyFailure(
-          unprocessed ? 'retryable' : 'unknown',
-          unprocessed ? 'HTTP/2 từ chối stream trước khi xử lý.' : 'Kết nối HTTP/2 đóng trước khi Zalo xác nhận.',
-        ));
+          retryReason ? 'retryable' : 'unknown',
+          retryReason ? 'HTTP/2 từ chối stream trước khi xử lý.' : 'Kết nối HTTP/2 đóng trước khi Zalo xác nhận.',
+        ), undefined, retryReason);
       };
       // Node emits close even after error. Classify the final reset code and GOAWAY there.
       stream.on('error', () => {});

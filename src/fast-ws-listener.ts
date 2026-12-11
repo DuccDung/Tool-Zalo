@@ -140,17 +140,23 @@ function buildWsUrl(baseUrl: string, apiVersion: number, apiType: number): strin
   return url.toString();
 }
 
+interface WsMessageTiming {
+  wsArrivedAt: number;
+  receivedAt: number;
+  decodeMs: number;
+  wsEndpoint?: string;
+}
+
 function mapRawGroupMessage(
   msg: RawZaloGroupMsg,
-  wsArrivedAt: number,
-  decodeMs: number,
+  timing: WsMessageTiming,
 ): Omit<IncomingMessage, 'ownerId' | 'botId' | 'botAccountId'> {
   const numericTs = Number(msg.ts);
   const timestamp = Number.isFinite(numericTs)
     ? numericTs > 1e12
       ? numericTs
       : numericTs * 1000
-    : Date.now();
+    : timing.receivedAt;
   const uidFrom = String(msg.uidFrom ?? '');
   const msgId = String(msg.msgId ?? '');
   const cliMsgId = String(msg.cliMsgId ?? '');
@@ -168,8 +174,10 @@ function mapRawGroupMessage(
     senderName: (typeof msg.dName === 'string' && msg.dName) || 'Thành viên',
     content: msg.content,
     timestamp,
-    wsArrivedAt,
-    decodeMs,
+    wsArrivedAt: timing.wsArrivedAt,
+    wsEndpoint: timing.wsEndpoint,
+    wsLagMs: Number.isFinite(numericTs) ? timing.receivedAt - timestamp : null,
+    decodeMs: timing.decodeMs,
     quote: {
       content: msg.content as SendMessageQuote['content'],
       msgType,
@@ -345,6 +353,7 @@ export class FastZaloListener {
     const baseUrl = this.wsUrls[this.urlIndex % this.wsUrls.length]!;
     const wsUrl = buildWsUrl(baseUrl, this.config.apiVersion, this.config.apiType);
     const parsedHost = new URL(wsUrl).host;
+    let wsEndpoint = parsedHost;
     let openedThisSocket = false;
 
     const ws = new WebSocket(wsUrl, {
@@ -371,6 +380,9 @@ export class FastZaloListener {
       openedThisSocket = true;
       this.openedOnce = true;
       const rawSocket = (ws as unknown as { _socket?: Socket })._socket;
+      if (rawSocket?.remoteAddress && rawSocket.remoteAddress !== parsedHost) {
+        wsEndpoint = `${parsedHost} (${rawSocket.remoteAddress})`;
+      }
       if (rawSocket && typeof rawSocket.setNoDelay === 'function') {
         rawSocket.setNoDelay(true);
         rawSocket.setKeepAlive?.(true, 10_000);
@@ -385,7 +397,7 @@ export class FastZaloListener {
         : Array.isArray(raw)
           ? Buffer.concat(raw)
           : Buffer.from(raw);
-      this.processFrame(buf, ws);
+      this.processFrame(buf, ws, wsEndpoint);
     });
 
     ws.on('close', (code: number) => {
@@ -411,7 +423,7 @@ export class FastZaloListener {
    * Processes a single raw Zalo WS binary frame synchronously.
    * Exposed for deterministic unit testing of header filtering, decryption, and dispatch.
    */
-  processFrame(data: Buffer, activeWs?: WebSocket): void {
+  processFrame(data: Buffer, activeWs?: WebSocket, wsEndpoint?: string): void {
     const wsArrivedAt = performance.now();
     if (data.byteLength < 4) return;
 
@@ -422,6 +434,7 @@ export class FastZaloListener {
     // 1. HOT PATH: Group incoming messages (cmd=521, subCmd=0).
     if (version === 1 && cmd === 521 && subCmd === 0) {
       if (data.byteLength <= 4) return;
+      const receivedAt = Date.now();
       try {
         const outer = JSON.parse(data.toString('utf8', 4)) as Partial<FastWsEnvelope>;
         if (typeof outer.data !== 'string' || typeof outer.encrypt !== 'number') return;
@@ -433,6 +446,7 @@ export class FastZaloListener {
         const decodeMs = Number((performance.now() - wsArrivedAt).toFixed(3));
         const emitMessage = this.events?.message;
         if (!emitMessage) return;
+        const timing = { wsArrivedAt, receivedAt, decodeMs, wsEndpoint };
 
         for (let i = 0; i < groupMsgs.length; i++) {
           const msg = groupMsgs[i]!;
@@ -442,7 +456,7 @@ export class FastZaloListener {
           if (String(msg.uidFrom) === '0') {
             continue;
           }
-          emitMessage(mapRawGroupMessage(msg, wsArrivedAt, decodeMs));
+          emitMessage(mapRawGroupMessage(msg, timing));
         }
       } catch (err) {
         this.events?.error(err);

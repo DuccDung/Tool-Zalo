@@ -221,7 +221,14 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
     await new Promise<void>((r) => deadWss.close(() => r()));
 
     const deadUrl = `ws://127.0.0.1:${deadPort}/ws`;
-    const liveUrl = `ws://127.0.0.1:${livePort}/ws`;
+    const liveUrl = `ws://127.0.0.1:${livePort}/ws?ticket=fixture`;
+    wss.on('connection', (client) => {
+      const groupMsgs = [
+        { msgId: '1', uidFrom: '100', idTo: '200', content: 'order', ts: Date.now() - 25 },
+        { msgId: '2', uidFrom: '100', idTo: '200', content: 'order', ts: 'invalid' },
+      ];
+      client.send(makeWsFrame(1, 521, 0, JSON.stringify({ encrypt: 0, data: JSON.stringify({ data: { groupMsgs } }) })));
+    });
 
     const listener = new FastZaloListener({
       wsUrls: [deadUrl, liveUrl],
@@ -234,23 +241,28 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
     });
 
     let connected = false;
+    const received: Array<Omit<IncomingMessage, 'ownerId' | 'botId' | 'botAccountId'>> = [];
     listener.on({
       connected: () => {
         connected = true;
       },
       closed: () => {},
       error: () => {},
-      message: () => {},
+      message: (msg) => received.push(msg),
     });
 
     try {
       listener.start();
       const deadline = Date.now() + 2000;
-      while (!connected && Date.now() < deadline) {
+      while (received.length < 2 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 15));
       }
       assert.equal(connected, true);
       assert.equal(listener.getOrderedWsUrls()[0], liveUrl);
+      assert.equal(received.length, 2);
+      assert.equal(received[0]!.wsEndpoint, `127.0.0.1:${livePort} (127.0.0.1)`);
+      assert.ok(received[0]!.wsLagMs! >= 25);
+      assert.equal(received[1]!.wsLagMs, null);
     } finally {
       listener.stop();
       await new Promise<void>((r) => wss.close(() => r()));

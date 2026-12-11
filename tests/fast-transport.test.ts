@@ -458,6 +458,7 @@ describe('FastGroupSender native AES parity & speed', () => {
       assert.equal(refuseFirstStream, false);
       assert.equal(hitsA + hitsB, beforeTotal + 1); // Exactly 1 accepted message, never duplicated!
       assert.deepEqual(r3.attempts?.map((attempt) => attempt.outcome), ['retryable', 'confirmed']);
+      assert.equal(r3.attempts?.[0]?.retryReason, 'h2-refused-stream');
 
       const beforeDisconnect = hitsA + hitsB;
       disconnectAfterPost = true;
@@ -481,6 +482,75 @@ describe('FastGroupSender native AES parity & speed', () => {
         new Promise<void>((r) => srvA.close(() => r())),
         new Promise<void>((r) => srvB.close(() => r())),
       ]);
+    }
+  });
+
+  it('reevaluates an idle HTTP/2 edge when its reply latency changes', async (t) => {
+    const { cert, key } = makeSelfSignedCert();
+    const keyBuf = randomBytes(32);
+    const delays = [35, 35];
+    const hits = [0, 0];
+    const response = JSON.stringify({ error_code: 0, data: fastEncodeAes(keyBuf, JSON.stringify({
+      error_code: 0, data: { msgId: 'confirmed' },
+    })) });
+    const servers = delays.map((_, index) => {
+      const server = createH2SecureServer({ cert, key });
+      server.on('stream', (stream) => {
+        stream.on('error', () => {});
+        stream.on('end', () => {
+          hits[index] = hits[index]! + 1;
+          setTimeout(() => {
+            if (stream.destroyed || stream.closed) return;
+            stream.respond({ ':status': 200 });
+            stream.end(response);
+          }, delays[index]);
+        });
+        stream.resume();
+      });
+      return server;
+    });
+    await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))));
+    const endpoints = servers.map((server, index) => ({
+      host: '127.0.0.1', port: (server.address() as AddressInfo).port, label: `edge-${index}`,
+    }));
+    const sender = FastGroupSender.createForConfig({
+      hostname: '127.0.0.1', port: endpoints[0]!.port, origin: `https://127.0.0.1:${endpoints[0]!.port}`,
+      quotePath: '/quote', sendMsgPath: '/send', keyBuf, userAgent: 'TestUA', cookieHeader: 'zpsid=test',
+      tlsOptions: { ca: cert, rejectUnauthorized: false }, edgeEndpoints: endpoints,
+    });
+    const realNow = performance.now.bind(performance);
+    let elapsedMs = 0;
+    t.mock.method(performance, 'now', () => realNow() + elapsedMs);
+    try {
+      sender.startWarmup();
+      await waitFor(() => sender.getReadySlotCount() === 2 && sender.getPingRttMs() !== null);
+      const send = () => sender.sendGroupReply(makeTarget(), 'ok');
+      const first = await send();
+      const active = endpoints.findIndex((edge) => edge.label === first.edgeIp);
+      assert.notEqual(active, -1);
+      const standby = 1 - active;
+      delays[active] = 5;
+      delays[standby] = 100;
+      assert.equal((await send()).edgeIp, endpoints[standby]!.label);
+      elapsedMs += 31_000;
+      assert.equal((await send()).edgeIp, endpoints[active]!.label);
+
+      // The standby's last reply is older than a minute. The active route has recent samples.
+      elapsedMs += 31_000;
+      delays[active] = 45;
+      delays[standby] = 5;
+      const before = hits[0]! + hits[1]!;
+      const replies = [];
+      for (let i = 0; i < 12; i++) {
+        replies.push(await send());
+      }
+      const durations = replies.map((reply) => reply.attempts![0]!.totalMs).sort((a, b) => a - b);
+      t.diagnostic(`12 replies after the route change: p50 ${durations[5]!.toFixed(2)} ms, p95 ${durations[11]!.toFixed(2)} ms`);
+      assert.equal(hits[0]! + hits[1]! - before, replies.length);
+      assert.ok(replies.every((reply) => reply.edgeIp === endpoints[standby]!.label));
+    } finally {
+      sender.stop();
+      await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     }
   });
 });

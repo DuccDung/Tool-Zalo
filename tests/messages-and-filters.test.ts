@@ -77,7 +77,12 @@ class MockLiveSession implements ZaloLiveSession {
   async replyMessage(target: ReplyTarget, text: string, quote = true, mention = false) {
     if (this.refuseNextReply) {
       this.refuseNextReply = false;
-      throw new ReplyFailure('retryable', 'Stream chưa được xử lý.');
+      const failure = new ReplyFailure('retryable', 'Stream chưa được xử lý.');
+      failure.attempts = [{
+        protocol: 'h2', edge: '192.0.2.10', reusedSocket: true,
+        responseHeadersMs: null, totalMs: 3, outcome: 'retryable', retryReason: 'h2-refused-stream',
+      }];
+      throw failure;
     }
     this.replied.push({ target, text, quote, mention });
     if (this.loseNextConfirmation) {
@@ -105,6 +110,8 @@ class MockLiveSession implements ZaloLiveSession {
       senderName,
       content,
       timestamp: ts,
+      wsEndpoint: 'ws.example.test (192.0.2.10)',
+      wsLagMs: 25,
       quote: {
         content,
         msgType: 'webchat',
@@ -453,9 +460,17 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(stats.auto.confirmed, 2);
       assert.equal(stats.auto.unknown, 1);
       assert.equal(stats.auto.backupUsed, 1);
+      assert.deepEqual(stats.auto.wsLagMs, { count: 3, p50: 25, p95: 25, p99: 25 });
+      assert.deepEqual(stats.auto.ingress, [{
+        endpoint: 'ws.example.test (192.0.2.10)', count: 3, wsLagMs: stats.auto.wsLagMs,
+      }]);
+      assert.deepEqual(stats.auto.retryReasons, { 'h2-refused-stream': 1 });
       assert.equal(stats.manual.count, 1);
+      assert.deepEqual(stats.manual.ingress, []);
       const otherStats = await (await fetch(`${base}/api/reply-stats`, { headers: { Cookie: cookieB } })).json();
       assert.equal(otherStats.auto.count, 0);
+      assert.deepEqual(otherStats.auto.ingress, []);
+      assert.deepEqual(otherStats.auto.retryReasons, {});
     } finally {
       pool.shutdown();
       await localServer.close();

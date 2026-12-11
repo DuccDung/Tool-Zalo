@@ -70,6 +70,8 @@ export interface IncomingMessage {
   content: unknown;
   timestamp: number;
   wsArrivedAt?: number;
+  wsEndpoint?: string;
+  wsLagMs?: number | null;
   decodeMs?: number;
   quote: SendMessageQuote;
 }
@@ -106,6 +108,7 @@ export interface ReplyAttempt {
   responseHeadersMs: number | null;
   totalMs: number;
   outcome: 'confirmed' | 'retryable' | 'rejected' | 'unknown';
+  retryReason?: 'h2-request-error' | 'h2-refused-stream' | 'h2-goaway';
 }
 
 export class ReplyFailure extends Error {

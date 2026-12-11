@@ -19,6 +19,7 @@ interface StoredEntry {
   target: ReplyTarget;
   dedupeKey: string;
   fullContent: string;
+  wsEndpoint?: string;
   backup?: { botId: string; target: ReplyTarget };
 }
 
@@ -42,6 +43,8 @@ interface ReplySample {
   decodeMs: number | null;
   filterMs: number | null;
   prepareMs: number | null;
+  wsEndpoint?: string;
+  wsLagMs: number | null;
   attempts: ReplyAttempt[];
 }
 
@@ -190,12 +193,22 @@ export class MessageHub {
     const summarize = (mode: ReplySample['mode']) => {
       const samples = all.filter((sample) => sample.mode === mode);
       const byRoute = new Map<string, ReplyAttempt[]>();
+      const byEndpoint = new Map<string, ReplySample[]>();
+      const retryReasons = new Map<NonNullable<ReplyAttempt['retryReason']>, number>();
       for (const sample of samples) {
+        if (sample.wsEndpoint) {
+          const received = byEndpoint.get(sample.wsEndpoint);
+          if (received) received.push(sample);
+          else byEndpoint.set(sample.wsEndpoint, [sample]);
+        }
         for (const attempt of sample.attempts) {
           const key = `${attempt.protocol} ${attempt.reusedSocket ? 'warm' : 'cold'} ${attempt.edge}`;
           const route = byRoute.get(key);
           if (route) route.push(attempt);
           else byRoute.set(key, [attempt]);
+          if (attempt.retryReason) {
+            retryReasons.set(attempt.retryReason, (retryReasons.get(attempt.retryReason) ?? 0) + 1);
+          }
         }
       }
       return {
@@ -213,6 +226,13 @@ export class MessageHub {
         decodeMs: percentiles(samples.flatMap((sample) => sample.decodeMs ?? [])),
         filterMs: percentiles(samples.flatMap((sample) => sample.filterMs ?? [])),
         prepareMs: percentiles(samples.flatMap((sample) => sample.prepareMs ?? [])),
+        wsLagMs: percentiles(samples.flatMap((sample) => sample.wsLagMs ?? [])),
+        ingress: [...byEndpoint].map(([endpoint, received]) => ({
+          endpoint,
+          count: received.length,
+          wsLagMs: percentiles(received.flatMap((sample) => sample.wsLagMs ?? [])),
+        })),
+        retryReasons: Object.fromEntries(retryReasons),
         routes: [...byRoute].map(([route, attempts]) => ({
           route,
           count: attempts.length,
@@ -228,7 +248,9 @@ export class MessageHub {
     return { auto: summarize('auto'), manual: summarize('manual') };
   }
 
-  private recordReply(message: FeedMessage, totalMs: number, filterMs: number | null): void {
+  private recordReply(entry: StoredEntry, totalMs: number, filterMs: number | null): void {
+    const { message } = entry;
+    const wsEndpoint = message.replyMode === 'auto' ? entry.wsEndpoint : undefined;
     this.replySamples[this.nextReplySample] = {
       ownerId: message.ownerId,
       mode: message.replyMode!,
@@ -239,6 +261,8 @@ export class MessageHub {
       decodeMs: message.replyMode === 'auto' ? message.decodeMs : null,
       filterMs,
       prepareMs: message.replyPrepareMs,
+      wsEndpoint,
+      wsLagMs: wsEndpoint ? message.wsLagMs : null,
       attempts: message.replyAttempts,
     };
     this.nextReplySample = (this.nextReplySample + 1) % MAX_REPLY_SAMPLES;
@@ -322,8 +346,9 @@ export class MessageHub {
     }
 
     const evalResult = collectFilterDetails(compiled, fastEval);
-    const rawLag = receivedAt - incoming.timestamp;
-    const wsLagMs = Number.isFinite(rawLag) && rawLag >= 0 && rawLag <= 60_000 ? Math.round(rawLag) : null;
+    const rawLag = incoming.wsLagMs === undefined ? receivedAt - incoming.timestamp : incoming.wsLagMs;
+    const wsLagMs = rawLag !== null && Number.isFinite(rawLag) && rawLag >= 0 && rawLag <= 60_000
+      ? Math.round(rawLag) : null;
 
     const message: FeedMessage = {
       id: randomUUID(),
@@ -360,7 +385,7 @@ export class MessageHub {
       repliedAt: null,
     };
 
-    const entry: StoredEntry = { message, target, dedupeKey, fullContent: incoming.content };
+    const entry: StoredEntry = { message, target, dedupeKey, fullContent: incoming.content, wsEndpoint: incoming.wsEndpoint };
 
     let list = this.byOwner.get(ownerId);
     if (!list) {
@@ -485,7 +510,7 @@ export class MessageHub {
     }
     this.inFlightKeys.delete(entry.dedupeKey);
     this.remember(entry.dedupeKey);
-    this.recordReply(entry.message, performance.now() - hrStart, filterMs);
+    this.recordReply(entry, performance.now() - hrStart, filterMs);
     if (this.byId.has(entry.message.id)) this.emitUpdate(entry.message.ownerId, entry.message);
   }
 }

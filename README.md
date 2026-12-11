@@ -39,6 +39,8 @@ npm run check
 
 - Sau khi đăng nhập dashboard, mở `/api/reply-stats` để xem p50, p95, p99 và số mẫu của Auto, Nhận thủ công và từng tuyến gửi. Số liệu giữ trong RAM cho tối đa 4.096 lượt gửi gần nhất của tiến trình. `eventLoopDelayMs` là số đo chung của tiến trình, với độ phân giải 10 ms.
 - `dispatchMs` của Auto tính từ callback WebSocket đến lúc gọi gửi. `prepareMs` là thời gian tạo payload gửi nhanh. `responseHeadersMs` tính từ lúc transport bắt đầu lượt gửi đến khi nhận header phản hồi. Thời gian tổng bắt đầu tại backend, còn nhóm `unclassified` gồm các lượt qua SDK hoặc dừng trước khi có số liệu transport.
+- `auto.ingress` gom các lượt Auto theo máy chủ WebSocket thực tế. `wsLagMs` ước lượng thời gian từ timestamp của tin Zalo đến khi VPS nhận frame, nên phụ thuộc độ chính xác đồng hồ. `retryReasons` đếm các lỗi HTTP/2 đã xác định được là an toàn để chuyển tuyến.
+- Tuyến HTTP/2 được so theo thời gian nhận header trong 60 giây gần nhất, hoặc theo PING khi cả hai tuyến thiếu mẫu mới. Tuyến dự phòng đã lâu chưa gửi có thể được đo lại bằng một lượt reply thật, cách lần đo thử trước ít nhất 60 giây.
 - Với nút **Nhận**, xem `tool-zalo:order-visible` và `tool-zalo:accept-response` trong bộ đo Performance của trình duyệt. `Server-Timing` trên API nhận đơn ghi thời gian xử lý phía máy chủ.
 - Khi so VPS, dùng cùng nhóm thử nghiệm và lưu báo cáo trước/sau trong các khung giờ tương đương. So riêng lượt HTTP/2 nóng và lượt dự phòng, cùng tỷ lệ xác nhận và chưa rõ kết quả.
 - **Chưa rõ kết quả** nghĩa là Zalo có thể đã nhận phản hồi. Dashboard khóa gửi lại cho đơn đó trong bộ nhớ. **Dùng bot dự phòng** mặc định tắt. Khi bật, chỉ một bot khác của cùng người dùng đã nhận chính tin gốc có thể gửi nếu bot chính chưa gửi được.
