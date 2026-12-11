@@ -13,6 +13,8 @@ export interface CompiledFilter {
   excludes: CompiledKeyword[];
   includeAnyRegex: RegExp | null;
   excludeRegex: RegExp | null;
+  pickupPatterns: RegExp[];
+  dropoffPatterns: RegExp[];
 }
 
 export interface FastMatchResult {
@@ -38,6 +40,39 @@ function escapeRegExp(value: string): string {
 function buildAnyRegex(list: CompiledKeyword[]): RegExp | null {
   if (list.length === 0) return null;
   return new RegExp(list.map((item) => escapeRegExp(item.norm)).join('|'));
+}
+
+function foldLocation(value: string): string {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').replace(/đ/g, 'd');
+}
+
+function compileLocation(value: string): RegExp | null {
+  const location = foldLocation(normalizeForMatch(value));
+  const parts = location.match(/\p{Nd}+|\S/gu);
+  if (!parts) return null;
+
+  // Allow optional whitespace between characters while matching each number as a whole.
+  const pattern = parts.map((part) => {
+    if (/^\p{Nd}/u.test(part)) return `(?<!\\p{Nd})${part}(?!\\p{Nd})`;
+    return escapeRegExp(part);
+  }).join('\\s*');
+  return new RegExp(pattern, 'u');
+}
+
+function matchesRoute(pickups: RegExp[], dropoffs: RegExp[], normalized: string): boolean {
+  const text = foldLocation(normalized);
+  if (pickups.length === 0) return dropoffs.some((pattern) => pattern.test(text));
+  if (dropoffs.length === 0) return pickups.some((pattern) => pattern.test(text));
+
+  // The earliest ending pickup leaves the largest suffix available for a dropoff.
+  let pickupEnd = Infinity;
+  for (const pattern of pickups) {
+    const match = pattern.exec(text);
+    if (match) pickupEnd = Math.min(pickupEnd, match.index + match[0].length);
+  }
+  if (pickupEnd === Infinity) return false;
+  const suffix = text.slice(pickupEnd);
+  return dropoffs.some((pattern) => pattern.test(suffix));
 }
 
 export function normalizeForMatch(value: string): string {
@@ -77,6 +112,8 @@ export function compileFilter(settings: FilterSettings): CompiledFilter {
     excludes,
     includeAnyRegex: buildAnyRegex(includes),
     excludeRegex: buildAnyRegex(excludes),
+    pickupPatterns: settings.pickupLocations.map(compileLocation).filter((pattern) => pattern !== null),
+    dropoffPatterns: settings.dropoffLocations.map(compileLocation).filter((pattern) => pattern !== null),
   };
 }
 
@@ -104,6 +141,10 @@ export function fastMatchFilter(
   }
 
   if (compiled.excludeRegex !== null && compiled.excludeRegex.test(normalized)) {
+    return { matched: false, normalized, groupAllowed: true };
+  }
+  if ((compiled.pickupPatterns.length > 0 || compiled.dropoffPatterns.length > 0) &&
+      !matchesRoute(compiled.pickupPatterns, compiled.dropoffPatterns, normalized)) {
     return { matched: false, normalized, groupAllowed: true };
   }
 

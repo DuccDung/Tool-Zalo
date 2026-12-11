@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -217,15 +217,47 @@ describe('KeywordMatcher & FilterStore', () => {
       groupIds: ['1001', '1002'],
       includeKeywords: ['Hà Nội', 'hà nội', 'Nội Bài'],
       excludeKeywords: ['chốt'],
+      pickupLocations: ['  Mỹ   Đình ', 'mỹ đình', 'Bến xe, Hà Nội'],
+      dropoffLocation: 'Bắc Giang',
       replyText: 'Nhận nhé bác!',
       autoAccept: true,
     });
     assert.deepEqual(saved.includeKeywords, ['Hà Nội', 'Nội Bài']);
+    assert.deepEqual(saved.pickupLocations, ['Mỹ Đình', 'Bến xe, Hà Nội']);
+    assert.deepEqual(saved.dropoffLocations, ['Bắc Giang']);
+    assert.equal(saved.pickupLocation, 'Mỹ Đình');
+    assert.equal(saved.dropoffLocation, 'Bắc Giang');
     assert.equal(saved.replyText, 'Nhận nhé bác!');
 
     const store2 = new FilterStore(dir);
     assert.deepEqual(store2.get('user-1'), saved);
     assert.equal(store2.get('user-2').autoAccept, false);
+
+    const cleared = await store2.update('user-1', { pickupLocations: [], pickupLocation: saved.pickupLocation });
+    assert.deepEqual(cleared.pickupLocations, []);
+    assert.equal(cleared.pickupLocation, '');
+    assert.deepEqual(cleared.dropoffLocations, ['Bắc Giang']);
+  });
+
+  it('loads saved filters with missing or scalar route settings', () => {
+    const dir = createTempDir();
+    const { file } = new FilterStore(dir);
+    writeFileSync(file, JSON.stringify({
+      version: 1,
+      byUser: {
+        'user-1': { includeKeywords: ['300k'], autoAccept: true },
+        'user-2': { pickupLocation: 'Quận 1', dropoffLocation: 'Bình Thạnh, TP HCM' },
+      },
+    }));
+    const store = new FilterStore(dir);
+    const saved = store.get('user-1');
+    assert.deepEqual(saved.pickupLocations, []);
+    assert.deepEqual(saved.dropoffLocations, []);
+    assert.equal(saved.autoAccept, true);
+    assert.equal(evaluateFilter(store.getCompiled('user-1'), '1001', '1 khách 300k').matched, true);
+    assert.deepEqual(store.get('user-2').pickupLocations, ['Quận 1']);
+    assert.deepEqual(store.get('user-2').dropoffLocations, ['Bình Thạnh, TP HCM']);
+    assert.equal(evaluateFilter(store.getCompiled('user-2'), '1001', 'Quận 1 → Bình Thạnh, TP HCM').matched, true);
   });
 
   it('publishes only saved filters and composes concurrent patches in order', async () => {
@@ -275,6 +307,80 @@ describe('KeywordMatcher & FilterStore', () => {
     // Verify literal dot in 'hủy.' did NOT falsely exclude 'hủy rồi'
     assert.equal(fastMatchFilter(compiled, '1001', '300k+ hủy rồi nhé').matched, true);
     assert.equal(fastMatchFilter(compiled, '1001', '300k+ hủy. rồi nhé').matched, false);
+  });
+
+  it('matches locations in order with optional spacing, accents, and casing', () => {
+    const settings = {
+      ...defaultFilterSettings(),
+      pickupLocations: ['Quận 1'],
+      dropoffLocations: ['Bình Thạnh'],
+      excludeKeywords: ['đã nhận'],
+    };
+    const compiled = compileFilter(settings);
+    for (const content of [
+      'Điểm đón: Quận 1\r\nĐiểm trả: Bình Thạnh',
+      '1 khách QUAN 1 -> BINH THANH',
+      '2 khách Quận 1 tầm 7h qua Bình Thạnh 300k'.normalize('NFD'),
+      'Quận 1 - Bình Thạnh',
+      'Quận 1 và Bình Thạnh',
+      'qUan1 qua binhthanh',
+      'quan1binhthanh',
+      'quận1\tbìnhthạnh',
+      'Bình Thạnh, Quận 1 7h Bình Thạnh',
+    ]) {
+      assert.equal(evaluateFilter(compiled, '1001', content).matched, true, content);
+    }
+    for (const content of [
+      'Bình Thạnh → Quận 1',
+      'Đón: Bình Thạnh Trả: Quận 1',
+      'binhthanhquan1',
+      '1 khách Quận 1',
+      '1 khách Bình Thạnh',
+      'Quận 12 → Bình Thạnh',
+      'quan12binhthanh',
+      'Quận 1 → Bình Thạnh đã nhận',
+    ]) {
+      assert.equal(evaluateFilter(compiled, '1001', content).matched, false, content);
+    }
+    const pickupOnly = compileFilter({ ...settings, dropoffLocations: [] });
+    assert.equal(evaluateFilter(pickupOnly, '1001', '1 khách quan1').matched, true);
+    assert.equal(evaluateFilter(pickupOnly, '1001', '1 khách quan12').matched, false);
+    const dropoffOnly = compileFilter({ ...settings, pickupLocations: [] });
+    assert.equal(evaluateFilter(dropoffOnly, '1001', '1 khách binhthanh').matched, true);
+    assert.equal(evaluateFilter(dropoffOnly, '1001', '1 khách quan1').matched, false);
+
+    const compactSettings = compileFilter({ ...settings, pickupLocations: ['quan1'], dropoffLocations: ['binhthanh'] });
+    assert.equal(evaluateFilter(compactSettings, '1001', 'Quận 1 có khách tới Bình Thạnh').matched, true);
+    const withKeyword = compileFilter({ ...settings, includeKeywords: ['gấp'] });
+    assert.equal(evaluateFilter(withKeyword, '1001', 'quan1binhthanh').matched, false);
+    assert.equal(evaluateFilter(withKeyword, '1001', 'quan1binhthanh gấp').matched, true);
+  });
+
+  it('keeps address numbers distinct and requires separate matches for identical locations', () => {
+    const settings = { ...defaultFilterSettings(), pickupLocations: ['12 Lê Lợi'], dropoffLocations: ['Quận 1'] };
+    const compiled = compileFilter(settings);
+    assert.equal(evaluateFilter(compiled, '1001', '12leloi quan1').matched, true);
+    assert.equal(evaluateFilter(compiled, '1001', '112leloi quan1').matched, false);
+
+    const adjacentNumbers = compileFilter({ ...settings, pickupLocations: ['12 3/2'] });
+    assert.equal(evaluateFilter(adjacentNumbers, '1001', '12 3/2 quan1').matched, true);
+    assert.equal(evaluateFilter(adjacentNumbers, '1001', '123/2 quan1').matched, false);
+
+    const sameLocation = compileFilter({ ...settings, pickupLocations: settings.dropoffLocations });
+    assert.equal(evaluateFilter(sameLocation, '1001', 'quan1').matched, false);
+    assert.equal(evaluateFilter(sameLocation, '1001', 'quan1quan1').matched, true);
+  });
+
+  it('accepts any selected pickup followed by any selected dropoff', () => {
+    const compiled = compileFilter({
+      ...defaultFilterSettings(),
+      pickupLocations: ['Quận 1 Bình Thạnh', 'Quận 1', 'Quận 3'],
+      dropoffLocations: ['Bình Thạnh', 'Gò Vấp'],
+    });
+    assert.equal(evaluateFilter(compiled, '1001', 'quan1binhthanh').matched, true);
+    assert.equal(evaluateFilter(compiled, '1001', 'quan3govap').matched, true);
+    assert.equal(evaluateFilter(compiled, '1001', 'govapquan3').matched, false);
+    assert.equal(evaluateFilter(compiled, '1001', 'quan3tanbinh').matched, false);
   });
 });
 
@@ -396,22 +502,37 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
 
       // Enable Auto mode -> next matching order replies automatically straight from RAM!
       s1.emitGroupText('1001', 'old-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang');
-      await fetch(`${base}/api/filters`, {
+      const routeFilter = await fetch(`${base}/api/filters`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Cookie: cookieA },
-        body: JSON.stringify({ autoAccept: true }),
+        body: JSON.stringify({
+          autoAccept: true, includeKeywords: [],
+          pickupLocations: ['Cầu Giấy', 'Mỹ Đình'],
+          dropoffLocations: ['Bắc Ninh', 'Bắc Giang'],
+        }),
       });
+      assert.equal(routeFilter.status, 200);
+      const { filter } = await routeFilter.json();
+      assert.deepEqual(filter.pickupLocations, ['Cầu Giấy', 'Mỹ Đình']);
+      assert.deepEqual(filter.dropoffLocations, ['Bắc Ninh', 'Bắc Giang']);
       assert.equal(s1.replied.length, 1);
 
-      s1.emitGroupText('1001', 'msg-200', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 450k');
+      s1.emitGroupText('1001', 'reverse-order', 'driver-88', 'Lê Minh', 'bacgiangmydinh');
+      assert.equal(s1.replied.length, 1);
+      s1.emitGroupText('1001', 'msg-200', 'driver-88', 'Lê Minh', '2 khách mydinhbacgiang 450k');
       await waitFor(() => s1.replied.length === 2);
       assert.equal(s1.replied[1]!.quote, true);
       assert.equal(s1.replied[1]!.mention, false);
       assert.equal(s1.replied[1]!.target.quote.msgId, 'msg-200');
       const listAfterAuto = (await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json()) as {
-        messages: Array<{ msgId: string; status: string; replyMode: string }>;
+        messages: Array<{ msgId: string; matched: boolean; status: string; replyMode: string }>;
       };
+      assert.equal(listAfterAuto.messages.find((m) => m.msgId === 'old-order')?.matched, false);
+      const reverse = listAfterAuto.messages.find((m) => m.msgId === 'reverse-order');
+      assert.equal(reverse?.matched, false);
+      assert.equal(reverse?.status, 'new');
       const autoMsg = listAfterAuto.messages.find((m) => m.msgId === 'msg-200')!;
+      assert.equal(autoMsg.matched, true);
       assert.equal(autoMsg.status, 'accepted');
       assert.equal(autoMsg.replyMode, 'auto');
 
@@ -422,7 +543,7 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       });
       assert.equal(patch.status, 200);
       s1.emitGroupText('1001', 'long-order', 'driver-88', 'Lê Minh',
-        `2 khách đi Bắc Giang ${' '.repeat(2050)}đã nhận`);
+        `2 khách Mỹ Đình đi Bắc Giang ${' '.repeat(2050)}đã nhận`);
       const afterLong = await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json();
       const longOrder = afterLong.messages.find((m: { msgId: string }) => m.msgId === 'long-order');
       assert.equal(longOrder?.matched, false);
@@ -430,8 +551,8 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(s1.replied.length, 2);
 
       s1.loseNextConfirmation = true;
-      s1.emitGroupText('1001', 'unknown-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
-      s2.emitGroupText('1001', 'unknown-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
+      s1.emitGroupText('1001', 'unknown-order', 'driver-88', 'Lê Minh', '2 khách Mỹ Đình đi Bắc Giang 350k');
+      s2.emitGroupText('1001', 'unknown-order', 'driver-88', 'Lê Minh', '2 khách Mỹ Đình đi Bắc Giang 350k');
       const afterTimeout = await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json();
       const unknown = afterTimeout.messages.find((m: { msgId: string }) => m.msgId === 'unknown-order');
       assert.equal(unknown.status, 'unknown');
@@ -445,8 +566,8 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(s2.replied.length, 0);
 
       s1.refuseNextReply = true;
-      s1.emitGroupText('1001', 'fallback-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
-      s2.emitGroupText('1001', 'fallback-order', 'driver-88', 'Lê Minh', '2 khách đi Bắc Giang 350k');
+      s1.emitGroupText('1001', 'fallback-order', 'driver-88', 'Lê Minh', '2 khách Mỹ Đình đi Bắc Giang 350k');
+      s2.emitGroupText('1001', 'fallback-order', 'driver-88', 'Lê Minh', '2 khách Mỹ Đình đi Bắc Giang 350k');
       await waitFor(() => s2.replied.length === 1);
       const afterFallback = await (await fetch(`${base}/api/messages`, { headers: { Cookie: cookieA } })).json();
       const fallback = afterFallback.messages.find((m: { msgId: string }) => m.msgId === 'fallback-order');

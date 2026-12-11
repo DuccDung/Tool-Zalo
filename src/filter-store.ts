@@ -32,6 +32,10 @@ export function defaultFilterSettings(): FilterSettings {
     includeKeywords: [],
     includeMode: 'any',
     excludeKeywords: [],
+    pickupLocations: [],
+    dropoffLocations: [],
+    pickupLocation: '',
+    dropoffLocation: '',
     replyText: 'ok',
     quoteAndMention: false,
     autoAccept: false,
@@ -55,7 +59,7 @@ function sanitizeKeywords(raw: unknown, label: string): string[] {
     const clean = item.normalize('NFC').replace(/\s+/g, ' ').trim();
     if (!clean) continue;
     if (clean.length > MAX_KEYWORD_LENGTH) {
-      throw new FilterError(400, `Mỗi từ khóa trong ${label} tối đa ${MAX_KEYWORD_LENGTH} ký tự.`);
+      throw new FilterError(400, `Mỗi mục trong ${label} tối đa ${MAX_KEYWORD_LENGTH} ký tự.`);
     }
     const key = clean.toLocaleLowerCase('vi');
     if (seen.has(key)) continue;
@@ -86,6 +90,11 @@ function sanitizeGroupIds(raw: unknown): string[] {
   return result;
 }
 
+function sanitizeLocations(raw: unknown, legacy: unknown, fallback: string[], label: string): string[] {
+  if (raw !== undefined) return sanitizeKeywords(raw, label);
+  return legacy === undefined ? [...fallback] : sanitizeKeywords([legacy], label);
+}
+
 function sanitizeSettings(raw: Partial<FilterSettings>, fallback: FilterSettings): FilterSettings {
   const enabled = raw.enabled !== undefined ? Boolean(raw.enabled) : fallback.enabled;
   const groupIds = raw.groupIds !== undefined ? sanitizeGroupIds(raw.groupIds) : [...fallback.groupIds];
@@ -97,6 +106,8 @@ function sanitizeSettings(raw: Partial<FilterSettings>, fallback: FilterSettings
     raw.excludeKeywords !== undefined
       ? sanitizeKeywords(raw.excludeKeywords, 'Từ khóa loại trừ')
       : [...fallback.excludeKeywords];
+  const pickupLocations = sanitizeLocations(raw.pickupLocations, raw.pickupLocation, fallback.pickupLocations, 'Điểm đón');
+  const dropoffLocations = sanitizeLocations(raw.dropoffLocations, raw.dropoffLocation, fallback.dropoffLocations, 'Điểm trả');
 
   let includeMode: IncludeMode = fallback.includeMode;
   if (raw.includeMode !== undefined) {
@@ -128,6 +139,11 @@ function sanitizeSettings(raw: Partial<FilterSettings>, fallback: FilterSettings
     includeKeywords,
     includeMode,
     excludeKeywords,
+    pickupLocations,
+    dropoffLocations,
+    // Keep the scalar fields readable by clients using the previous filter format.
+    pickupLocation: pickupLocations[0] ?? '',
+    dropoffLocation: dropoffLocations[0] ?? '',
     replyText,
     quoteAndMention,
     autoAccept,

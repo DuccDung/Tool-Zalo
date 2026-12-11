@@ -164,6 +164,10 @@ export interface FilterSettings {
   includeKeywords: string[];
   includeMode: IncludeMode;
   excludeKeywords: string[];
+  pickupLocations: string[];
+  dropoffLocations: string[];
+  pickupLocation: string;
+  dropoffLocation: string;
   replyText: string;
   quoteAndMention: boolean;
   autoAccept: boolean;

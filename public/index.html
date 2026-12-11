@@ -428,6 +428,13 @@
       font-size: 11.5px;
       color: var(--muted);
     }
+    .route-fields {
+      min-inline-size: 0;
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }
+    .route-fields .chip { max-width: 100%; overflow-wrap: anywhere; }
     .mode-seg {
       display: inline-flex;
       background: #f1f5f9;
@@ -792,7 +799,7 @@
       </div>
       <div class="topbar-right">
         <span id="quickAutoLabel" class="auto-label">Auto</span>
-        <label class="switch" title="Tự động nhận đơn ngay khi khớp từ khóa">
+        <label class="switch" title="Tự động nhận đơn ngay khi khớp bộ lọc">
           <input id="quickAutoToggle" type="checkbox" aria-label="Tự động nhận đơn" disabled>
           <span class="switch-track"></span>
         </label>
@@ -802,7 +809,7 @@
     <!-- Topbar: Tab 2 (Filter Settings) -->
     <header id="topFilter" class="topbar hidden">
       <div class="topbar-left">
-        <span class="topbar-title">Lọc từ khóa</span>
+        <span class="topbar-title">Bộ lọc</span>
       </div>
       <div class="topbar-right">
         <span class="auto-label">Bật lọc</span>
@@ -853,6 +860,31 @@
             <button id="clearGroupSearchBtn" type="button" class="group-search-clear hidden" aria-label="Xóa tìm kiếm">×</button>
           </div>
           <div id="groupList" class="group-list" role="listbox" aria-label="Danh sách nhóm Zalo"></div>
+        </div>
+
+        <div class="sec">
+          <div class="sec-head">
+            <span id="routeTitle" class="sec-title">Tuyến đường</span>
+          </div>
+          <fieldset id="routeFields" class="route-fields" aria-labelledby="routeTitle" aria-describedby="routeHelp">
+            <div class="field">
+              <label for="pickupLocationInput">Điểm đón</label>
+              <div class="input-row">
+                <input id="pickupLocationInput" class="text-input" type="text" maxlength="100" placeholder="Thêm điểm đón (VD: Quận 1)">
+                <button id="addPickupLocation" type="button" class="primary" aria-label="Thêm điểm đón">+ Thêm</button>
+              </div>
+              <div id="pickupLocationChips" class="chips"></div>
+            </div>
+            <div class="field">
+              <label for="dropoffLocationInput">Điểm trả</label>
+              <div class="input-row">
+                <input id="dropoffLocationInput" class="text-input" type="text" maxlength="100" placeholder="Thêm điểm trả (VD: Bình Thạnh)">
+                <button id="addDropoffLocation" type="button" class="primary" aria-label="Thêm điểm trả">+ Thêm</button>
+              </div>
+              <div id="dropoffLocationChips" class="chips"></div>
+            </div>
+          </fieldset>
+          <div id="routeHelp" class="sec-sub">Tin khớp khi có một điểm đón trước một điểm trả. Để trống danh sách nào để bỏ qua điều kiện đó.</div>
         </div>
 
         <div class="sec">
@@ -1018,6 +1050,21 @@
     const groupSearchInput = document.getElementById('groupSearchInput');
     const clearGroupSearchBtn = document.getElementById('clearGroupSearchBtn');
     const groupListEl = document.getElementById('groupList');
+    const routeFields = document.getElementById('routeFields');
+    const routeLists = [
+      {
+        key: 'pickupLocations',
+        input: document.getElementById('pickupLocationInput'),
+        addButton: document.getElementById('addPickupLocation'),
+        chips: document.getElementById('pickupLocationChips'),
+      },
+      {
+        key: 'dropoffLocations',
+        input: document.getElementById('dropoffLocationInput'),
+        addButton: document.getElementById('addDropoffLocation'),
+        chips: document.getElementById('dropoffLocationChips'),
+      },
+    ];
     const modeAnyBtn = document.getElementById('modeAnyBtn');
     const modeAllBtn = document.getElementById('modeAllBtn');
     const includeInput = document.getElementById('includeInput');
@@ -1062,17 +1109,20 @@
     let currentBots = [];
     let currentGroups = [];
     let currentMessages = [];
-    let filterDraft = {
+    const DEFAULT_FILTER = {
       enabled: true,
       groupIds: [],
       includeKeywords: [],
       includeMode: 'any',
       excludeKeywords: [],
+      pickupLocations: [],
+      dropoffLocations: [],
       replyText: 'ok',
       quoteAndMention: false,
       autoAccept: false,
       fallbackBot: false,
     };
+    let filterDraft = structuredClone(DEFAULT_FILTER);
     let filterDirty = false;
     let savedFilter = null;
     let savingQuickAuto = false;
@@ -1172,8 +1222,10 @@
       currentBots = [];
       currentGroups = [];
       currentMessages = [];
+      filterDraft = structuredClone(DEFAULT_FILTER);
       filterDirty = false;
       savedFilter = null;
+      for (const { input } of routeLists) input.value = '';
       updateQuickAuto();
       groupSearchQuery = '';
       groupSearchInput.value = '';
@@ -1409,7 +1461,7 @@
         const msg = online === 0
           ? 'Chưa có bot Zalo nào đang online. Vào tab Bot để quét QR kết nối.'
           : feedFilter === 'matched'
-            ? 'Chưa có đơn mới khớp bộ lọc từ khóa. Bot đang lắng nghe realtime…'
+            ? 'Chưa có đơn mới khớp bộ lọc. Bot đang lắng nghe realtime…'
             : feedFilter === 'accepted'
             ? 'Chưa có phản hồi nào được Zalo xác nhận.'
               : 'Chưa nhận được tin nhắn nhóm nào.';
@@ -1542,7 +1594,12 @@
       if (settings.includeKeywords.length) {
         keywords = settings.includeMode === 'all' ? 'Khớp tất cả từ khóa' : 'Khớp bất kỳ từ khóa';
       }
-      return `${groups} · ${keywords}`;
+      const scope = [groups, keywords];
+      for (const [label, locations] of [['Đón', settings.pickupLocations], ['Trả', settings.dropoffLocations]]) {
+        if (locations.length === 1) scope.push(`${label} ở ${locations[0]}`);
+        if (locations.length > 1) scope.push(`${label} ở ${locations.length} điểm đã chọn`);
+      }
+      return scope.join(' · ');
     }
 
     function updateQuickAuto() {
@@ -1638,7 +1695,17 @@
       groupListEl.innerHTML = rows.join('');
     }
 
-    /* Render & Handle Tab 2: Keyword Filter Settings */
+    function filterChips(values, tone, emptyMessage = '') {
+      if (values.length === 0) {
+        return emptyMessage ? `<span class="sec-sub">${escapeHtml(emptyMessage)}</span>` : '';
+      }
+      return values.map((value, index) => {
+        const label = escapeHtml(value);
+        return `<span class="chip ${tone}">${label}<button type="button" class="chip-x" data-remove-index="${index}" aria-label="Xóa ${label}">×</button></span>`;
+      }).join('');
+    }
+
+    /* Render & Handle Tab 2: Filter Settings */
     function renderFilterForm() {
       filterEnabledToggle.checked = filterDraft.enabled;
       updateQuickAuto();
@@ -1652,23 +1719,17 @@
 
       renderGroupList();
 
-      includeChipsEl.innerHTML = filterDraft.includeKeywords.length === 0
-        ? `<span class="sec-sub">Chưa thêm từ khóa (sẽ khớp mọi tin trong nhóm đã chọn).</span>`
-        : filterDraft.includeKeywords.map((kw, idx) =>
-            `<span class="chip inc">${escapeHtml(kw)}<button type="button" class="chip-x" data-rm-inc="${idx}" aria-label="Xóa">×</button></span>`,
-          ).join('');
-
-      excludeChipsEl.innerHTML = filterDraft.excludeKeywords.length === 0
-        ? `<span class="sec-sub">Chưa có từ khóa chặn.</span>`
-        : filterDraft.excludeKeywords.map((kw, idx) =>
-            `<span class="chip exc">${escapeHtml(kw)}<button type="button" class="chip-x" data-rm-exc="${idx}" aria-label="Xóa">×</button></span>`,
-          ).join('');
+      for (const { key, chips } of routeLists) {
+        chips.innerHTML = filterChips(filterDraft[key], 'inc');
+      }
+      includeChipsEl.innerHTML = filterChips(filterDraft.includeKeywords, 'inc', 'Chưa thêm từ khóa bao gồm.');
+      excludeChipsEl.innerHTML = filterChips(filterDraft.excludeKeywords, 'exc', 'Chưa có từ khóa chặn.');
     }
 
-    function addKeyword(listKey, inputEl) {
+    function addFilterItems(listKey, inputEl, splitOnComma) {
       const raw = inputEl.value.trim();
       if (!raw) return;
-      const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+      const parts = splitOnComma ? raw.split(',').map((item) => item.trim()).filter(Boolean) : [raw];
       const existing = new Set(filterDraft[listKey].map((k) => k.toLocaleLowerCase('vi')));
       for (const p of parts) {
         const key = p.toLocaleLowerCase('vi');
@@ -1682,26 +1743,28 @@
       renderFilterForm();
     }
 
-    addIncludeBtn.addEventListener('click', () => addKeyword('includeKeywords', includeInput));
-    includeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addKeyword('includeKeywords', includeInput); } });
-    addExcludeBtn.addEventListener('click', () => addKeyword('excludeKeywords', excludeInput));
-    excludeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addKeyword('excludeKeywords', excludeInput); } });
+    function bindFilterList(key, input, addButton, chips, splitOnComma = true) {
+      const add = () => addFilterItems(key, input, splitOnComma);
+      addButton.addEventListener('click', add);
+      input.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing) return;
+        event.preventDefault();
+        add();
+      });
+      chips.addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-remove-index]');
+        if (!button) return;
+        filterDraft[key].splice(Number(button.dataset.removeIndex), 1);
+        filterDirty = true;
+        renderFilterForm();
+      });
+    }
 
-    includeChipsEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-rm-inc]');
-      if (!btn) return;
-      filterDraft.includeKeywords.splice(Number(btn.dataset.rmInc), 1);
-      filterDirty = true;
-      renderFilterForm();
-    });
-
-    excludeChipsEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-rm-exc]');
-      if (!btn) return;
-      filterDraft.excludeKeywords.splice(Number(btn.dataset.rmExc), 1);
-      filterDirty = true;
-      renderFilterForm();
-    });
+    bindFilterList('includeKeywords', includeInput, addIncludeBtn, includeChipsEl);
+    bindFilterList('excludeKeywords', excludeInput, addExcludeBtn, excludeChipsEl);
+    for (const { key, input, addButton, chips } of routeLists) {
+      bindFilterList(key, input, addButton, chips, false);
+    }
 
     groupSearchInput.addEventListener('input', () => {
       groupSearchQuery = groupSearchInput.value;
@@ -1755,7 +1818,9 @@
     });
 
     saveFilterBtn.addEventListener('click', async () => {
+      for (const { key, input } of routeLists) addFilterItems(key, input, false);
       saveFilterBtn.disabled = true;
+      routeFields.disabled = true;
       try {
         const payload = {
           ...filterDraft,
@@ -1763,14 +1828,15 @@
         };
         const res = await api('/api/filters', 'PUT', payload);
         savedFilter = res.filter;
-        filterDraft = res.filter;
+        filterDraft = structuredClone(res.filter);
         filterDirty = false;
         renderFilterForm();
-        showToast('✓ Đã lưu cài đặt lọc từ khóa', true);
+        showToast('✓ Đã lưu bộ lọc', true);
       } catch (err) {
         if (currentUser) showToast(err.message);
       } finally {
         saveFilterBtn.disabled = false;
+        routeFields.disabled = false;
       }
     });
 
@@ -1943,7 +2009,7 @@
           savedFilter = incoming;
           updateQuickAuto();
           if (!filterDirty) {
-            filterDraft = incoming;
+            filterDraft = structuredClone(incoming);
             renderFilterForm();
           }
         } catch { /* ignore */ }
