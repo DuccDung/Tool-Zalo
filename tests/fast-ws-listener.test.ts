@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, randomBytes } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
 import { deflateSync, gzipSync } from 'node:zlib';
+import { WebSocketServer } from 'ws';
 import {
   FastZaloListener,
   buildWsPingFrame,
@@ -40,19 +42,36 @@ function encryptZaloWsPayload(keyBuf: Buffer, jsonText: string, mode: 'none' | '
 }
 
 describe('FastZaloListener native WS decode & frame filtering', () => {
-  it('preserves 64-bit integer IDs verbatim without mutating long numbers in text content', () => {
-    const raw =
-      '{"data":{"groupMsgs":[{"msgId":7483920193847562915,"cliMsgId":1796890000123,"uidFrom":212811608480241957,"idTo":"987654321098765432","content":"stk: 123456789012345678, HN->HP 400k"}]}}';
-    const parsed = safeParseZaloJson(raw) as {
+  it('preserves 64-bit integer IDs verbatim across both fast-path and reviver-path without mutating text', () => {
+    const rawWithUnsafeInts =
+      '{"data":{"groupMsgs":[{"msgId":7483920193847562915,"cliMsgId":1796890000123,"uidFrom":212811608480241957,"idTo":"987654321098765432","arr":[9007199254740993],"content":"stk: 123456789012345678, HN->HP 400k"}]}}';
+    const parsed = safeParseZaloJson(rawWithUnsafeInts) as {
       data: {
-        groupMsgs: Array<{ msgId: string; cliMsgId: number; uidFrom: string; idTo: string; content: string }>;
+        groupMsgs: Array<{
+          msgId: string;
+          cliMsgId: number;
+          uidFrom: string;
+          idTo: string;
+          arr: string[];
+          content: string;
+        }>;
       };
     };
     const msg = parsed.data.groupMsgs[0]!;
     assert.equal(msg.msgId, '7483920193847562915');
     assert.equal(msg.uidFrom, '212811608480241957');
     assert.equal(msg.cliMsgId, 1796890000123);
+    assert.deepEqual(msg.arr, ['9007199254740993']);
     assert.equal(msg.content, 'stk: 123456789012345678, HN->HP 400k');
+
+    // Fast-path: quoted string IDs skip the reviver and stay pure C++ JSON.parse.
+    const rawQuoted =
+      '{"data":{"groupMsgs":[{"msgId":"7483920193847562915","uidFrom":"212811608480241957","content":"7h30 Ha Long 250k"}]}}';
+    const parsedFast = safeParseZaloJson(rawQuoted) as {
+      data: { groupMsgs: Array<{ msgId: string; uidFrom: string; content: string }> };
+    };
+    assert.equal(parsedFast.data.groupMsgs[0]!.msgId, '7483920193847562915');
+    assert.equal(parsedFast.data.groupMsgs[0]!.content, '7h30 Ha Long 250k');
   });
 
   for (const keyBytes of [16, 24, 32] as const) {
@@ -160,7 +179,7 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
     assert.equal(frame.toString('utf8', 4), '{"eventId":1700000000000}');
   });
 
-  it('decodes encrypted+compressed encrypt=2 WS frames in well under 0.5ms per message', () => {
+  it('decodes encrypted+compressed encrypt=2 WS frames in well under 0.5ms per message (both raw and %-encoded)', () => {
     const keyBuf = randomBytes(32);
     const jsonText = JSON.stringify({
       data: {
@@ -175,12 +194,66 @@ describe('FastZaloListener native WS decode & frame filtering', () => {
         ],
       },
     });
-    const env = { encrypt: 2, data: encryptZaloWsPayload(keyBuf, jsonText, 'gzip') };
+    const encodedData = encryptZaloWsPayload(keyBuf, jsonText, 'gzip');
+    const rawB64Data = decodeURIComponent(encodedData);
+    assert.deepEqual(
+      fastDecodeWsEvent({ encrypt: 2, data: rawB64Data }, keyBuf),
+      fastDecodeWsEvent({ encrypt: 2, data: encodedData }, keyBuf),
+    );
 
+    const env = { encrypt: 2, data: encodedData };
     for (let i = 0; i < 20; i++) fastDecodeWsEvent(env, keyBuf);
     const t0 = performance.now();
     for (let i = 0; i < 500; i++) fastDecodeWsEvent(env, keyBuf);
     const perMsgMs = (performance.now() - t0) / 500;
     assert.equal(perMsgMs < 0.5, true, `Expected <0.5ms/msg, got ${perMsgMs.toFixed(3)}ms`);
+  });
+
+  it('probes and ranks wsUrls by reachability/RTT before opening socket and cancels cleanly on stop()', async () => {
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((r) => wss.once('listening', r));
+    const livePort = (wss.address() as AddressInfo).port;
+
+    // Reserve and immediately close a dead port so probe gets instant ECONNREFUSED.
+    const deadWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((r) => deadWss.once('listening', r));
+    const deadPort = (deadWss.address() as AddressInfo).port;
+    await new Promise<void>((r) => deadWss.close(() => r()));
+
+    const deadUrl = `ws://127.0.0.1:${deadPort}/ws`;
+    const liveUrl = `ws://127.0.0.1:${livePort}/ws`;
+
+    const listener = new FastZaloListener({
+      wsUrls: [deadUrl, liveUrl],
+      cookie: 'zpsid=test',
+      userAgent: 'UA',
+      apiVersion: 649,
+      apiType: 30,
+      pingIntervalMs: 30_000,
+      probeTimeoutMs: 400,
+    });
+
+    let connected = false;
+    listener.on({
+      connected: () => {
+        connected = true;
+      },
+      closed: () => {},
+      error: () => {},
+      message: () => {},
+    });
+
+    try {
+      listener.start();
+      const deadline = Date.now() + 2000;
+      while (!connected && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(connected, true);
+      assert.equal(listener.getOrderedWsUrls()[0], liveUrl);
+    } finally {
+      listener.stop();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
   });
 });

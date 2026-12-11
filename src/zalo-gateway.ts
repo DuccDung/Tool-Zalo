@@ -166,7 +166,13 @@ class ZcaLiveSession implements ZaloLiveSession {
     // Use direct hot-socket native-AES fast path for group replies.
     if (target.isGroup && this.fastSender) {
       const fast = await this.fastSender.sendGroupReply(target, cleanText, quote, mention);
-      return { msgId: fast.msgId, reusedSocket: fast.reusedSocket, protocol: fast.protocol };
+      return {
+        msgId: fast.msgId,
+        reusedSocket: fast.reusedSocket,
+        protocol: fast.protocol,
+        edgeIp: fast.edgeIp,
+        pingRttMs: fast.pingRttMs,
+      };
     }
     const threadType = target.isGroup ? ThreadType.Group : ThreadType.User;
     let payload: Parameters<API['sendMessage']>[0];

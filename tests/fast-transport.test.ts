@@ -8,9 +8,11 @@ import { describe, it } from 'node:test';
 import {
   FastGroupSender,
   clearDnsCache,
+  encodeBase64FormParam,
   fastDecodeAes,
   fastEncodeAes,
   probeBestIpv4,
+  selectDiverseIps,
 } from '../src/fast-transport.js';
 import type { ReplyTarget } from '../src/types.js';
 
@@ -313,5 +315,144 @@ describe('FastGroupSender native AES parity & speed', () => {
     clearDnsCache();
     assert.equal(await probeBestIpv4('127.0.0.1', 443), '127.0.0.1');
     assert.equal(await probeBestIpv4('localhost', 443), '127.0.0.1');
+  });
+
+  it('matches encodeURIComponent byte-for-byte in encodeBase64FormParam', () => {
+    for (let i = 0; i < 100; i++) {
+      const b64 = randomBytes(16 + i).toString('base64');
+      const fast = encodeBase64FormParam(b64);
+      const expected = Buffer.from(`params=${encodeURIComponent(b64)}`, 'utf8');
+      assert.deepEqual(fast, expected);
+    }
+    const edge = 'abc+/=XYZ+==/';
+    assert.equal(encodeBase64FormParam(edge).toString('utf8'), `params=${encodeURIComponent(edge)}`);
+  });
+
+  it('selectDiverseIps prefers distinct /24 Zalo edge clusters', () => {
+    const zaloIps = ['49.213.114.19', '49.213.114.28', '49.213.95.132', '49.213.95.127', '49.213.95.137'];
+    assert.deepEqual(selectDiverseIps(zaloIps, 2), ['49.213.114.19', '49.213.95.132']);
+    assert.deepEqual(selectDiverseIps(['10.0.1.5', '10.0.1.9'], 2), ['10.0.1.5', '10.0.1.9']);
+    assert.deepEqual(selectDiverseIps(['127.0.0.1', '127.0.0.1'], 2), ['127.0.0.1']);
+  });
+
+  it('keeps 2 hot HTTP/2 slots across dual edges with 0ms GOAWAY failover and REFUSED_STREAM retry', async () => {
+    const { cert, key } = makeSelfSignedCert();
+    const keyBuf = randomBytes(32);
+    const sessionsA = new Set<Http2Session>();
+    const sessionsB = new Set<Http2Session>();
+    let hitsA = 0;
+    let hitsB = 0;
+    let blockEdge: 'A' | 'B' | null = null;
+    let refuseFirstStream = false;
+
+    const makeServer = (
+      label: 'A' | 'B',
+      sessSet: Set<Http2Session>,
+      onHit: () => void,
+    ) => {
+      const srv = createH2SecureServer({ cert, key });
+      srv.on('session', (sess) => {
+        sess.on('error', () => {});
+        if (blockEdge === label) {
+          sess.destroy();
+          return;
+        }
+        sessSet.add(sess);
+      });
+      srv.on('stream', (stream) => {
+        stream.on('error', () => {});
+        if (refuseFirstStream) {
+          refuseFirstStream = false;
+          stream.close(7); // NGHTTP2_REFUSED_STREAM
+          return;
+        }
+        onHit();
+        const chunks: Buffer[] = [];
+        stream.on('data', (c: Buffer) => chunks.push(c));
+        stream.on('end', () => {
+          const encParam = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('params')!;
+          const decoded = JSON.parse(fastDecodeAes(keyBuf, encParam)) as { message: string; qmsgId?: string };
+          assert.equal(decoded.message, 'ok');
+          assert.equal(decoded.qmsgId, '999');
+          const inner = fastEncodeAes(keyBuf, JSON.stringify({ error_code: 0, data: { msgId: `dual-${label}-${Date.now()}` } }));
+          stream.respond({ ':status': 200, 'content-type': 'application/json' });
+          stream.end(JSON.stringify({ error_code: 0, data: inner }));
+        });
+      });
+      return srv;
+    };
+
+    const srvA = makeServer('A', sessionsA, () => hitsA++);
+    const srvB = makeServer('B', sessionsB, () => hitsB++);
+
+    await Promise.all([
+      new Promise<void>((r) => srvA.listen(0, '127.0.0.1', r)),
+      new Promise<void>((r) => srvB.listen(0, '127.0.0.1', r)),
+    ]);
+    const portA = (srvA.address() as AddressInfo).port;
+    const portB = (srvB.address() as AddressInfo).port;
+
+    const sender = FastGroupSender.createForConfig({
+      hostname: '127.0.0.1',
+      port: portA,
+      origin: `https://127.0.0.1:${portA}`,
+      quotePath: '/api/group/quote?nretry=0&zpw_ver=649&zpw_type=30',
+      sendMsgPath: '/api/group/sendmsg?nretry=0&zpw_ver=649&zpw_type=30',
+      keyBuf,
+      userAgent: 'TestUA',
+      cookieHeader: 'zpsid=test',
+      tlsOptions: { ca: cert, rejectUnauthorized: false },
+      edgeEndpoints: [
+        { host: '127.0.0.1', port: portA, label: 'edge-A' },
+        { host: '127.0.0.1', port: portB, label: 'edge-B' },
+      ],
+      h2PingIntervalMs: 60_000,
+    });
+
+    try {
+      sender.startWarmup();
+      await waitFor(() => sender.getReadySlotCount() === 2 && sender.getPingRttMs() !== null);
+
+      // 1. First reply succeeds over hot H2 and reports edgeIp + pingRttMs.
+      const r1 = await sender.sendGroupReply(makeTarget('3001'), 'ok', true, false);
+      assert.equal(r1.protocol, 'h2');
+      assert.equal(r1.reusedSocket, true);
+      assert.equal(r1.edgeIp === 'edge-A' || r1.edgeIp === 'edge-B', true);
+      assert.equal(typeof r1.pingRttMs, 'number');
+
+      // 2. Trigger GOAWAY on whichever edge served r1 while it briefly rejects reconnects
+      //    -> next send immediately routes to the peer hot H2 edge (0ms downtime, reusedSocket=true).
+      const failedLabel = r1.edgeIp === 'edge-A' ? 'A' : 'B';
+      const activeSet = failedLabel === 'A' ? sessionsA : sessionsB;
+      const expectedPeer = failedLabel === 'A' ? 'edge-B' : 'edge-A';
+      blockEdge = failedLabel;
+      for (const s of activeSet) s.goaway(0);
+      await waitFor(() => sender.getActiveEdgeIps().length === 1 && sender.getActiveEdgeIps()[0] === expectedPeer);
+
+      const r2 = await sender.sendGroupReply(makeTarget('3002'), 'ok', true, false);
+      assert.equal(r2.protocol, 'h2');
+      assert.equal(r2.reusedSocket, true);
+      assert.equal(r2.edgeIp, expectedPeer);
+
+      // 3. Unblock peer edge so both slots are hot again, then refuse the very first stream
+      //    -> must transparently fail over to the hot peer H2 slot (still H2, never duplicated).
+      blockEdge = null;
+      await waitFor(() => sender.getReadySlotCount() === 2);
+      refuseFirstStream = true;
+      const beforeTotal = hitsA + hitsB;
+      const r3 = await sender.sendGroupReply(makeTarget('3003'), 'ok', true, false);
+      assert.equal(r3.protocol, 'h2');
+      assert.equal(r3.reusedSocket, true);
+      assert.equal(refuseFirstStream, false);
+      assert.equal(hitsA + hitsB, beforeTotal + 1); // Exactly 1 accepted message, never duplicated!
+    } finally {
+      sender.stop();
+      for (const s of sessionsA) s.destroy();
+      for (const s of sessionsB) s.destroy();
+      await Promise.all([
+        new Promise<void>((r) => srvA.close(() => r())),
+        new Promise<void>((r) => srvB.close(() => r())),
+      ]);
+    }
   });
 });

@@ -19,10 +19,11 @@ const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
 const DNS_PROBE_TIMEOUT_MS = 1_500;
 const MAX_PROBE_IPS = 5;
 const H2_PING_INTERVAL_MS = 8_000;
-const H2_PING_TIMEOUT_MS = 3_000;
+const H2_PING_TIMEOUT_MS = 2_500;
 const H1_WARMUP_INTERVAL_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 10_000;
-const H2_RECONNECT_DELAYS_MS = [500, 1_500, 5_000, 15_000];
+const H2_RECONNECT_DELAYS_MS = [0, 500, 1_500, 5_000, 15_000];
+const H2_COLD_RETRY_DELAYS_MS = [500, 1_500, 5_000, 15_000];
 
 const SAFE_H2_RETRY_CODES = new Set([
   'ERR_HTTP2_INVALID_SESSION',
@@ -38,13 +39,67 @@ interface DnsCacheEntry {
   probing: boolean;
 }
 
+export interface HostProbeResult {
+  hostname: string;
+  ip: string;
+  rttMs: number;
+}
+
 const dnsCache = new Map<string, DnsCacheEntry>();
 
 export function clearDnsCache(): void {
   dnsCache.clear();
 }
 
-function probeSingleTcpRtt(ip: string, port: number): Promise<{ ip: string; rttMs: number } | null> {
+function subnet24(ip: string): string | null {
+  if (isIP(ip) !== 4) return null;
+  const lastDot = ip.lastIndexOf('.');
+  return lastDot > 0 ? ip.slice(0, lastDot) : null;
+}
+
+/**
+ * Picks up to `maxCount` distinct IPs from an RTT-ranked list, preferring
+ * different /24 clusters so one congested Zalo edge PoP cannot stall replies.
+ */
+export function selectDiverseIps(addresses: readonly string[], maxCount = 2): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const ip of addresses) {
+    if (!ip || seen.has(ip)) continue;
+    seen.add(ip);
+    unique.push(ip);
+  }
+  if (unique.length <= 1 || maxCount <= 1) return unique.slice(0, maxCount);
+
+  const picked: string[] = [unique[0]!];
+  const pickedSubnets = new Set<string>();
+  const firstSub = subnet24(unique[0]!);
+  if (firstSub) pickedSubnets.add(firstSub);
+
+  // First pass: prefer distinct /24 subnets.
+  for (let i = 1; i < unique.length && picked.length < maxCount; i++) {
+    const ip = unique[i]!;
+    const sub = subnet24(ip);
+    if (sub && !pickedSubnets.has(sub)) {
+      picked.push(ip);
+      pickedSubnets.add(sub);
+    }
+  }
+  // Second pass: fill remaining slots with next fastest distinct IPs.
+  for (let i = 1; i < unique.length && picked.length < maxCount; i++) {
+    const ip = unique[i]!;
+    if (!picked.includes(ip)) {
+      picked.push(ip);
+    }
+  }
+  return picked;
+}
+
+function probeSingleTcpRtt(
+  ip: string,
+  port: number,
+  timeoutMs = DNS_PROBE_TIMEOUT_MS,
+): Promise<{ ip: string; rttMs: number } | null> {
   return new Promise((resolve) => {
     const t0 = performance.now();
     let settled = false;
@@ -56,7 +111,7 @@ function probeSingleTcpRtt(ip: string, port: number): Promise<{ ip: string; rttM
     };
     const socket = netCreateConnection({ host: ip, port });
     socket.setNoDelay(true);
-    socket.setTimeout(DNS_PROBE_TIMEOUT_MS);
+    socket.setTimeout(timeoutMs);
     socket.once('connect', () => finish({ ip, rttMs: performance.now() - t0 }));
     socket.once('timeout', () => finish(null));
     socket.once('error', () => finish(null));
@@ -65,16 +120,17 @@ function probeSingleTcpRtt(ip: string, port: number): Promise<{ ip: string; rttM
 
 /**
  * Resolves all IPv4 A-records for a hostname and races lightweight TCP probes
- * in parallel so hot sockets always pin the lowest-RTT Zalo edge IP.
+ * in parallel, returning the fastest reachable IP and its measured TCP RTT.
  */
-export async function probeBestIpv4(hostname: string, port = 443): Promise<string | null> {
+export async function probeHostRtt(
+  hostname: string,
+  port = 443,
+  timeoutMs = DNS_PROBE_TIMEOUT_MS,
+): Promise<HostProbeResult | null> {
   if (isIP(hostname) !== 0 || hostname === 'localhost') {
-    return hostname === 'localhost' ? '127.0.0.1' : hostname;
-  }
-
-  const existing = dnsCache.get(hostname);
-  if (existing && existing.probing) {
-    return existing.addresses[0] ?? null;
+    const ip = hostname === 'localhost' ? '127.0.0.1' : hostname;
+    const res = await probeSingleTcpRtt(ip, port, timeoutMs);
+    return res ? { hostname, ip: res.ip, rttMs: res.rttMs } : null;
   }
 
   let addresses: string[] = [];
@@ -91,26 +147,22 @@ export async function probeBestIpv4(hostname: string, port = 443): Promise<strin
     }
     addresses = [...unique];
   } catch {
-    return existing?.addresses[0] ?? null;
+    return null;
   }
 
-  if (addresses.length === 0) return existing?.addresses[0] ?? null;
+  if (addresses.length === 0) return null;
 
   const entry: DnsCacheEntry = {
     addresses,
     family: 4,
     expiresAt: Date.now() + DNS_CACHE_TTL_MS,
-    probing: addresses.length > 1,
+    probing: true,
   };
   dnsCache.set(hostname, entry);
 
-  if (addresses.length === 1) {
-    return addresses[0]!;
-  }
-
   const candidates = addresses.slice(0, MAX_PROBE_IPS);
   try {
-    const results = await Promise.all(candidates.map((ip) => probeSingleTcpRtt(ip, port)));
+    const results = await Promise.all(candidates.map((ip) => probeSingleTcpRtt(ip, port, timeoutMs)));
     const reachable = results
       .filter((r): r is { ip: string; rttMs: number } => r !== null)
       .sort((a, b) => a.rttMs - b.rttMs);
@@ -122,12 +174,32 @@ export async function probeBestIpv4(hostname: string, port = 443): Promise<strin
       }
       entry.addresses = ranked;
       entry.expiresAt = Date.now() + DNS_CACHE_TTL_MS;
+      return { hostname, ip: reachable[0]!.ip, rttMs: reachable[0]!.rttMs };
     }
   } finally {
     entry.probing = false;
   }
 
-  return entry.addresses[0] ?? null;
+  return null;
+}
+
+/**
+ * Resolves all IPv4 A-records for a hostname and races lightweight TCP probes
+ * in parallel so hot sockets always pin the lowest-RTT Zalo edge IP.
+ */
+export async function probeBestIpv4(hostname: string, port = 443): Promise<string | null> {
+  if (isIP(hostname) !== 0 || hostname === 'localhost') {
+    return hostname === 'localhost' ? '127.0.0.1' : hostname;
+  }
+
+  const existing = dnsCache.get(hostname);
+  if (existing && existing.probing) {
+    return existing.addresses[0] ?? null;
+  }
+
+  const probed = await probeHostRtt(hostname, port, DNS_PROBE_TIMEOUT_MS);
+  if (probed) return probed.ip;
+  return dnsCache.get(hostname)?.addresses[0] ?? existing?.addresses[0] ?? null;
 }
 
 export function getCachedBestIp(hostname: string): string | null {
@@ -136,6 +208,14 @@ export function getCachedBestIp(hostname: string): string | null {
   const entry = dnsCache.get(hostname);
   if (!entry || entry.expiresAt <= Date.now()) return null;
   return entry.addresses[0] ?? null;
+}
+
+export function getRankedCachedIps(hostname: string): string[] {
+  if (isIP(hostname) !== 0) return [hostname];
+  if (hostname === 'localhost') return ['127.0.0.1'];
+  const entry = dnsCache.get(hostname);
+  if (!entry || entry.expiresAt <= Date.now()) return [];
+  return [...entry.addresses];
 }
 
 function demoteIp(hostname: string, failedIp: string): void {
@@ -248,10 +328,59 @@ function decodeBody(raw: Buffer, encoding: string | undefined): string {
   return raw.toString('utf8');
 }
 
+/**
+ * Zero-regex, single-allocation encoder for `params=<encodeURIComponent(base64)>`.
+ * Base64 only contains [A-Za-z0-9+/=], where only '+', '/', '=' require escaping.
+ */
+export function encodeBase64FormParam(base64: string): Buffer {
+  const len = base64.length;
+  let extra = 0;
+  for (let i = 0; i < len; i++) {
+    const c = base64.charCodeAt(i);
+    if (c === 43 || c === 47 || c === 61) extra += 2; // '+', '/', '='
+  }
+  const out = Buffer.allocUnsafe(7 + len + extra);
+  out[0] = 112; // p
+  out[1] = 97; // a
+  out[2] = 114; // r
+  out[3] = 97; // a
+  out[4] = 109; // m
+  out[5] = 115; // s
+  out[6] = 61; // =
+  let pos = 7;
+  for (let i = 0; i < len; i++) {
+    const c = base64.charCodeAt(i);
+    if (c === 43) {
+      out[pos++] = 37;
+      out[pos++] = 50;
+      out[pos++] = 66;
+    } else if (c === 47) {
+      out[pos++] = 37;
+      out[pos++] = 50;
+      out[pos++] = 70;
+    } else if (c === 61) {
+      out[pos++] = 37;
+      out[pos++] = 51;
+      out[pos++] = 68;
+    } else {
+      out[pos++] = c;
+    }
+  }
+  return out;
+}
+
 export interface FastSendResult {
   msgId: string;
   reusedSocket: boolean;
   protocol: 'h2' | 'h1';
+  edgeIp?: string;
+  pingRttMs?: number | null;
+}
+
+export interface EdgeEndpoint {
+  host: string;
+  port: number;
+  label?: string;
 }
 
 export interface FastGroupSenderConfig {
@@ -266,18 +395,40 @@ export interface FastGroupSenderConfig {
   refreshCookie?: () => string | undefined;
   tlsOptions?: Partial<TlsConnectionOptions>;
   enableHttp2?: boolean;
+  edgeEndpoints?: EdgeEndpoint[];
   h2PingIntervalMs?: number;
   h1WarmupIntervalMs?: number;
   requestTimeoutMs?: number;
 }
 
+interface H2Slot {
+  index: number;
+  targetHost: string;
+  targetPort: number;
+  origin: string;
+  edgeLabel: string;
+  pinnedIp: string | null;
+  session: ClientHttp2Session | null;
+  ready: boolean;
+  connectedOnce: boolean;
+  connectFailures: number;
+  reconnectAttempt: number;
+  cachedTlsSession?: Buffer;
+  lastPingRttMs: number | null;
+  emaPingMs: number | null;
+  inFlight: number;
+  pingTimer?: NodeJS.Timeout;
+  pingInitTimer?: NodeJS.Timeout;
+  reconnectTimer?: NodeJS.Timeout;
+  reconnectImmediate?: NodeJS.Immediate;
+}
+
 /**
  * Ultra-low-latency Zalo Group message sender:
- * - Primary HTTP/2 (h2) over TLS 1.3 with HPACK header compression & 128-stream multiplexing
- * - Native 8-byte H2 PING keep-alive (zero collision with incoming orders) + zero-downtime GOAWAY handoff
- * - Multi-IP DNS RTT race to pin the fastest Zalo edge IP + TLS 1.3 Session Ticket resumption
- * - Native OpenSSL AES-NI encryption (replaces pure-JS crypto-js)
- * - Automatic fallback to dual-warm HTTP/1.1 LIFO Keep-Alive pool if H2 is unavailable
+ * - Dual-cluster HTTP/2 (h2) pool over TLS 1.3 spanning 2 distinct /24 Zalo edge subnets
+ * - Staggered 8-byte H2 PING RTT tracking + adaptive slot routing + 0ms idle reconnect & GOAWAY handoff
+ * - Single-pass OpenSSL AES-NI encryption + zero-regex Base64 form encoding
+ * - Safe pre-execution failover (H2 Slot A -> H2 Slot B -> warm HTTP/1.1 LIFO pool), never duplicating after send
  */
 export class FastGroupSender {
   private readonly agent: HttpsAgent;
@@ -290,6 +441,7 @@ export class FastGroupSender {
   private readonly userAgent: string;
   private readonly refreshCookieFn?: () => string | undefined;
   private readonly tlsOptions?: Partial<TlsConnectionOptions>;
+  private readonly customEndpoints?: EdgeEndpoint[];
   private readonly h2PingIntervalMs: number;
   private readonly h1WarmupIntervalMs: number;
   private readonly requestTimeoutMs: number;
@@ -298,16 +450,8 @@ export class FastGroupSender {
   private h2SendHeaders: OutgoingHttpHeaders;
   private h2QuoteHeaders: OutgoingHttpHeaders;
 
-  private h2Session: ClientHttp2Session | null = null;
-  private h2Ready = false;
+  private readonly slots: H2Slot[] = [];
   private h2Disabled = false;
-  private h2ConnectFailures = 0;
-  private h2ReconnectAttempt = 0;
-  private cachedTlsSession?: Buffer;
-  private lastPingRttMs: number | null = null;
-
-  private h2PingTimer?: NodeJS.Timeout;
-  private h2ReconnectTimer?: NodeJS.Timeout;
   private h1WarmupTimer?: NodeJS.Timeout;
   private dnsRefreshTimer?: NodeJS.Timeout;
   private stopped = false;
@@ -323,6 +467,7 @@ export class FastGroupSender {
     this.cookieHeader = config.cookieHeader;
     this.refreshCookieFn = config.refreshCookie;
     this.tlsOptions = config.tlsOptions;
+    this.customEndpoints = config.edgeEndpoints?.slice(0, 2);
     this.h2Disabled = config.enableHttp2 === false;
     this.h2PingIntervalMs = config.h2PingIntervalMs ?? H2_PING_INTERVAL_MS;
     this.h1WarmupIntervalMs = config.h1WarmupIntervalMs ?? H1_WARMUP_INTERVAL_MS;
@@ -330,6 +475,34 @@ export class FastGroupSender {
 
     this.h2SendHeaders = this.buildH2Headers(this.sendMsgPath);
     this.h2QuoteHeaders = this.buildH2Headers(this.quotePath);
+
+    if (this.customEndpoints && this.customEndpoints.length > 0) {
+      for (let i = 0; i < this.customEndpoints.length; i++) {
+        const ep = this.customEndpoints[i]!;
+        this.slots.push(
+          this.createSlot(
+            i,
+            ep.host,
+            ep.port,
+            `https://${ep.host}:${ep.port}`,
+            isIP(ep.host) !== 0 ? ep.host : null,
+            ep.label ?? `${ep.host}:${ep.port}`,
+          ),
+        );
+      }
+    } else {
+      const initialIp = getCachedBestIp(this.hostname);
+      this.slots.push(
+        this.createSlot(
+          0,
+          initialIp ?? this.hostname,
+          this.port,
+          this.origin,
+          initialIp,
+          initialIp ?? this.hostname,
+        ),
+      );
+    }
 
     this.agent = new HttpsAgent({
       keepAlive: true,
@@ -341,6 +514,32 @@ export class FastGroupSender {
       lookup: cachedIpv4Lookup as never,
       ...(config.tlsOptions ?? {}),
     });
+  }
+
+  private createSlot(
+    index: number,
+    targetHost: string,
+    targetPort: number,
+    origin: string,
+    pinnedIp: string | null,
+    edgeLabel: string,
+  ): H2Slot {
+    return {
+      index,
+      targetHost,
+      targetPort,
+      origin,
+      edgeLabel,
+      pinnedIp,
+      session: null,
+      ready: false,
+      connectedOnce: false,
+      connectFailures: 0,
+      reconnectAttempt: 0,
+      lastPingRttMs: null,
+      emaPingMs: null,
+      inFlight: 0,
+    };
   }
 
   static createForConfig(config: FastGroupSenderConfig): FastGroupSender {
@@ -410,18 +609,41 @@ export class FastGroupSender {
     };
   }
 
+  private isSlotReady(slot: H2Slot): boolean {
+    return (
+      !this.h2Disabled &&
+      slot.ready &&
+      slot.session !== null &&
+      !slot.session.closed &&
+      !slot.session.destroyed
+    );
+  }
+
   getPingRttMs(): number | null {
-    return this.lastPingRttMs;
+    let best: number | null = null;
+    for (const slot of this.slots) {
+      if (slot.lastPingRttMs !== null && (best === null || slot.lastPingRttMs < best)) {
+        best = slot.lastPingRttMs;
+      }
+    }
+    return best;
+  }
+
+  getReadySlotCount(): number {
+    if (this.h2Disabled) return 0;
+    let count = 0;
+    for (const slot of this.slots) {
+      if (this.isSlotReady(slot)) count++;
+    }
+    return count;
+  }
+
+  getActiveEdgeIps(): string[] {
+    return this.slots.filter((s) => this.isSlotReady(s)).map((s) => s.edgeLabel);
   }
 
   isHttp2Ready(): boolean {
-    return (
-      !this.h2Disabled &&
-      this.h2Ready &&
-      this.h2Session !== null &&
-      !this.h2Session.closed &&
-      !this.h2Session.destroyed
-    );
+    return this.getReadySlotCount() > 0;
   }
 
   refreshCookieCache(): void {
@@ -437,109 +659,183 @@ export class FastGroupSender {
     }
   }
 
+  private syncDualSlotsFromDns(): void {
+    if (this.stopped || this.h2Disabled || this.customEndpoints) return;
+    const ranked = getRankedCachedIps(this.hostname);
+    if (ranked.length === 0) return;
+
+    const desired = selectDiverseIps(ranked, 2);
+    const slot0 = this.slots[0]!;
+
+    // Keep an already-live slot 0 undisturbed; assign slot 1 to a different /24 cluster IP.
+    if (!slot0.pinnedIp && desired[0]) {
+      slot0.pinnedIp = desired[0];
+      slot0.targetHost = desired[0];
+      slot0.edgeLabel = desired[0];
+    }
+
+    if (desired.length >= 2) {
+      const secondIp = desired.find((ip) => ip !== slot0.pinnedIp) ?? desired[1]!;
+      if (this.slots.length < 2) {
+        const slot1 = this.createSlot(1, secondIp, this.port, this.origin, secondIp, secondIp);
+        this.slots.push(slot1);
+        this.ensureSlotSession(slot1);
+      } else {
+        const slot1 = this.slots[1]!;
+        if (!this.isSlotReady(slot1) && slot1.pinnedIp !== secondIp) {
+          slot1.pinnedIp = secondIp;
+          slot1.targetHost = secondIp;
+          slot1.edgeLabel = secondIp;
+          this.ensureSlotSession(slot1);
+        }
+      }
+    }
+  }
+
   startWarmup(): void {
     if (this.stopped) return;
 
-    if (!this.dnsRefreshTimer) {
+    if (!this.customEndpoints && !this.dnsRefreshTimer) {
       void probeBestIpv4(this.hostname, this.port).then(() => {
-        if (!this.stopped && !this.h2Disabled && !this.h2Session) {
-          this.ensureH2Session();
+        if (this.stopped || this.h2Disabled) return;
+        this.syncDualSlotsFromDns();
+        for (const slot of this.slots) {
+          if (!slot.session) this.ensureSlotSession(slot);
         }
       });
       this.dnsRefreshTimer = setInterval(() => {
-        if (!this.stopped) void probeBestIpv4(this.hostname, this.port);
+        if (!this.stopped) {
+          void probeBestIpv4(this.hostname, this.port).then(() => {
+            if (!this.stopped && !this.h2Disabled) this.syncDualSlotsFromDns();
+          });
+        }
       }, DNS_CACHE_TTL_MS);
       this.dnsRefreshTimer.unref();
     }
 
     if (!this.h2Disabled) {
-      this.ensureH2Session();
+      for (const slot of this.slots) {
+        this.ensureSlotSession(slot);
+      }
     } else {
       this.startH1Warmup();
     }
   }
 
-  private scheduleH2Reconnect(): void {
-    if (this.stopped || this.h2Disabled || this.h2ReconnectTimer) return;
-    const delayMs =
-      H2_RECONNECT_DELAYS_MS[Math.min(this.h2ReconnectAttempt, H2_RECONNECT_DELAYS_MS.length - 1)]!;
-    this.h2ReconnectAttempt++;
-    this.h2ReconnectTimer = setTimeout(() => {
-      this.h2ReconnectTimer = undefined;
+  private clearSlotReconnectTimers(slot: H2Slot): void {
+    if (slot.reconnectTimer) {
+      clearTimeout(slot.reconnectTimer);
+      slot.reconnectTimer = undefined;
+    }
+    if (slot.reconnectImmediate) {
+      clearImmediate(slot.reconnectImmediate);
+      slot.reconnectImmediate = undefined;
+    }
+  }
+
+  private clearSlotPingTimers(slot: H2Slot): void {
+    if (slot.pingInitTimer) {
+      clearTimeout(slot.pingInitTimer);
+      slot.pingInitTimer = undefined;
+    }
+    if (slot.pingTimer) {
+      clearInterval(slot.pingTimer);
+      slot.pingTimer = undefined;
+    }
+  }
+
+  private scheduleSlotReconnect(slot: H2Slot, wasConnected: boolean): void {
+    if (this.stopped || this.h2Disabled || slot.reconnectTimer || slot.reconnectImmediate) return;
+    const schedule = wasConnected ? H2_RECONNECT_DELAYS_MS : H2_COLD_RETRY_DELAYS_MS;
+    const delayMs = schedule[Math.min(slot.reconnectAttempt, schedule.length - 1)]!;
+    slot.reconnectAttempt++;
+
+    if (delayMs === 0) {
+      slot.reconnectImmediate = setImmediate(() => {
+        slot.reconnectImmediate = undefined;
+        if (!this.stopped && !this.h2Disabled) {
+          this.ensureSlotSession(slot);
+        }
+      });
+      slot.reconnectImmediate.unref();
+      return;
+    }
+
+    slot.reconnectTimer = setTimeout(() => {
+      slot.reconnectTimer = undefined;
       if (!this.stopped && !this.h2Disabled) {
-        this.ensureH2Session();
+        this.ensureSlotSession(slot);
       }
     }, delayMs);
-    this.h2ReconnectTimer.unref();
+    slot.reconnectTimer.unref();
   }
 
-  private clearH2PingTimer(): void {
-    if (this.h2PingTimer) {
-      clearInterval(this.h2PingTimer);
-      this.h2PingTimer = undefined;
-    }
-  }
-
-  private ensureH2Session(): ClientHttp2Session | null {
+  private ensureSlotSession(slot: H2Slot): ClientHttp2Session | null {
     if (this.stopped || this.h2Disabled) return null;
-    if (this.h2Session && !this.h2Session.closed && !this.h2Session.destroyed) {
-      return this.h2Session;
+    if (slot.session && !slot.session.closed && !slot.session.destroyed) {
+      return slot.session;
     }
-    if (this.h2ReconnectTimer) {
-      clearTimeout(this.h2ReconnectTimer);
-      this.h2ReconnectTimer = undefined;
-    }
+    this.clearSlotReconnectTimers(slot);
 
-    const pinnedIp = getCachedBestIp(this.hostname);
-    const targetHost = pinnedIp ?? this.hostname;
+    const pinnedIp = slot.pinnedIp ?? (this.customEndpoints ? null : getCachedBestIp(this.hostname));
+    const targetHost = pinnedIp ?? slot.targetHost;
+    const targetPort = slot.targetPort;
     const servername = isIP(this.hostname) === 0 ? this.hostname : undefined;
-    let connectedOnce = false;
+    let connectedThisSession = false;
 
-    const session = http2Connect(this.origin, {
+    const session = http2Connect(slot.origin, {
       createConnection: () => {
         const socket = tlsConnect({
           ...(this.tlsOptions ?? {}),
           host: targetHost,
-          port: this.port,
+          port: targetPort,
           ...(servername ? { servername } : {}),
           ALPNProtocols: ['h2'],
-          ...(this.cachedTlsSession ? { session: this.cachedTlsSession } : {}),
-          lookup: pinnedIp ? undefined : (cachedIpv4Lookup as never),
+          ...(slot.cachedTlsSession ? { session: slot.cachedTlsSession } : {}),
+          lookup: pinnedIp || isIP(targetHost) !== 0 ? undefined : (cachedIpv4Lookup as never),
         });
         socket.setNoDelay(true);
+        socket.setKeepAlive(true, 10_000);
         socket.on('session', (tlsSession) => {
-          this.cachedTlsSession = tlsSession;
+          slot.cachedTlsSession = tlsSession;
         });
         return socket;
       },
     });
 
-    this.h2Session = session;
-    this.h2Ready = false;
+    slot.session = session;
+    slot.ready = false;
 
     session.once('connect', () => {
       if (this.stopped) {
         session.destroy();
         return;
       }
-      connectedOnce = true;
-      if (this.h2Session === session) {
-        this.h2Ready = true;
-        this.h2ConnectFailures = 0;
-        this.h2ReconnectAttempt = 0;
+      connectedThisSession = true;
+      if (slot.session === session) {
+        const remoteAddr = session.socket?.remoteAddress;
+        if (!this.customEndpoints && remoteAddr) {
+          slot.pinnedIp = remoteAddr;
+          slot.targetHost = remoteAddr;
+          slot.edgeLabel = remoteAddr;
+        }
+        slot.ready = true;
+        slot.connectedOnce = true;
+        slot.connectFailures = 0;
+        slot.reconnectAttempt = 0;
         this.stopH1Warmup();
-        this.startH2PingLoop(session);
+        this.startSlotPingLoop(slot, session);
       }
     });
 
     session.on('goaway', () => {
-      // Zero-downtime rotation: detach immediately, warm a fresh H2 session, let old streams finish.
-      if (this.h2Session === session) {
-        this.h2Session = null;
-        this.h2Ready = false;
-        this.clearH2PingTimer();
+      // Zero-downtime rotation: detach immediately, reconnect this slot while the peer slot serves live orders.
+      if (slot.session === session) {
+        slot.session = null;
+        slot.ready = false;
+        this.clearSlotPingTimers(slot);
         if (!this.stopped && !this.h2Disabled) {
-          this.ensureH2Session();
+          this.ensureSlotSession(slot);
         }
       }
       if (!session.closed && !session.destroyed) {
@@ -548,87 +844,138 @@ export class FastGroupSender {
     });
 
     session.on('error', () => {
-      if (pinnedIp && !connectedOnce) {
+      if (pinnedIp && !connectedThisSession && !this.customEndpoints) {
         demoteIp(this.hostname, pinnedIp);
       }
-      if (this.h2Session === session) {
-        this.h2Session = null;
-        this.h2Ready = false;
-        this.clearH2PingTimer();
+      if (slot.session === session) {
+        slot.session = null;
+        slot.ready = false;
+        this.clearSlotPingTimers(slot);
       }
     });
 
     session.on('close', () => {
-      if (this.h2Session === session) {
-        this.h2Session = null;
-        this.h2Ready = false;
-        this.clearH2PingTimer();
+      if (slot.session === session) {
+        slot.session = null;
+        slot.ready = false;
+        this.clearSlotPingTimers(slot);
       }
       if (this.stopped) return;
-      if (!connectedOnce) {
-        this.h2ConnectFailures++;
-        if (this.h2ConnectFailures >= 2) {
-          // Server rejected or failed H2 repeatedly; fall back cleanly to warm HTTP/1.1 pool.
+      if (!connectedThisSession) {
+        slot.connectFailures++;
+        const anyEverConnected = this.slots.some((s) => s.connectedOnce);
+        const allFailedTwice = this.slots.every((s) => !s.connectedOnce && s.connectFailures >= 2);
+        if (!anyEverConnected && allFailedTwice) {
+          // Server rejected or failed H2 across all slots; fall back cleanly to warm HTTP/1.1 pool.
           this.h2Disabled = true;
           this.startH1Warmup();
           return;
         }
       }
-      this.scheduleH2Reconnect();
+      this.scheduleSlotReconnect(slot, connectedThisSession);
     });
 
     return session;
   }
 
-  private startH2PingLoop(session: ClientHttp2Session): void {
-    this.clearH2PingTimer();
-    const runPing = () => {
-      if (this.stopped || this.h2Session !== session || session.closed || session.destroyed) {
-        this.clearH2PingTimer();
-        return;
+  private runSlotPing(slot: H2Slot, session: ClientHttp2Session): void {
+    if (this.stopped || slot.session !== session || session.closed || session.destroyed) {
+      this.clearSlotPingTimers(slot);
+      return;
+    }
+    let pingDone = false;
+    const timeout = setTimeout(() => {
+      if (pingDone) return;
+      pingDone = true;
+      if (slot.session === session) {
+        slot.session = null;
+        slot.ready = false;
+        slot.lastPingRttMs = null;
+        slot.emaPingMs = null;
+        this.clearSlotPingTimers(slot);
+        session.destroy();
+        if (!this.stopped && !this.h2Disabled) {
+          this.ensureSlotSession(slot);
+        }
       }
-      let pingDone = false;
-      const timeout = setTimeout(() => {
+    }, H2_PING_TIMEOUT_MS);
+    timeout.unref();
+
+    try {
+      session.ping((err, duration) => {
         if (pingDone) return;
         pingDone = true;
-        if (this.h2Session === session) {
-          this.h2Session = null;
-          this.h2Ready = false;
-          this.clearH2PingTimer();
-          session.destroy();
-          if (!this.stopped && !this.h2Disabled) {
-            this.ensureH2Session();
-          }
-        }
-      }, H2_PING_TIMEOUT_MS);
-      timeout.unref();
-
-      try {
-        session.ping((err, duration) => {
-          if (pingDone) return;
-          pingDone = true;
-          clearTimeout(timeout);
-          if (err) {
-            if (this.h2Session === session) {
-              this.h2Session = null;
-              this.h2Ready = false;
-              this.clearH2PingTimer();
-              session.destroy();
-              if (!this.stopped && !this.h2Disabled) {
-                this.ensureH2Session();
-              }
-            }
-            return;
-          }
-          this.lastPingRttMs = duration;
-        });
-      } catch {
         clearTimeout(timeout);
-      }
+        if (err) {
+          if (slot.session === session) {
+            slot.session = null;
+            slot.ready = false;
+            slot.lastPingRttMs = null;
+            slot.emaPingMs = null;
+            this.clearSlotPingTimers(slot);
+            session.destroy();
+            if (!this.stopped && !this.h2Disabled) {
+              this.ensureSlotSession(slot);
+            }
+          }
+          return;
+        }
+        slot.lastPingRttMs = duration;
+        slot.emaPingMs = slot.emaPingMs === null ? duration : slot.emaPingMs * 0.6 + duration * 0.4;
+      });
+    } catch {
+      clearTimeout(timeout);
+    }
+  }
+
+  private startSlotPingLoop(slot: H2Slot, session: ClientHttp2Session): void {
+    this.clearSlotPingTimers(slot);
+
+    // Measure initial PING RTT right after connect so the very first order routes to the fastest cluster.
+    this.runSlotPing(slot, session);
+
+    const startInterval = () => {
+      if (this.stopped || slot.session !== session || session.closed || session.destroyed) return;
+      slot.pingTimer = setInterval(() => {
+        this.runSlotPing(slot, session);
+      }, this.h2PingIntervalMs);
+      slot.pingTimer.unref();
     };
 
-    this.h2PingTimer = setInterval(runPing, this.h2PingIntervalMs);
-    this.h2PingTimer.unref();
+    // Stagger Slot 1 by half an interval so keep-alive PINGs interleave cleanly.
+    const staggerMs = slot.index === 0 ? 0 : Math.max(50, Math.floor(this.h2PingIntervalMs / 2));
+    if (staggerMs > 0) {
+      slot.pingInitTimer = setTimeout(() => {
+        slot.pingInitTimer = undefined;
+        this.runSlotPing(slot, session);
+        startInterval();
+      }, staggerMs);
+      slot.pingInitTimer.unref();
+    } else {
+      startInterval();
+    }
+  }
+
+  private pickBestH2Slot(excludeIndex?: number): H2Slot | null {
+    let bestReady: H2Slot | null = null;
+    let bestScore = Infinity;
+
+    for (const slot of this.slots) {
+      if (slot.index === excludeIndex) continue;
+      if (!this.isSlotReady(slot)) continue;
+      const score = (slot.emaPingMs ?? 15) + slot.inFlight * 2;
+      if (score < bestScore) {
+        bestScore = score;
+        bestReady = slot;
+      }
+    }
+    if (bestReady) return bestReady;
+
+    for (const slot of this.slots) {
+      if (slot.index === excludeIndex) continue;
+      return slot;
+    }
+    return null;
   }
 
   private startH1Warmup(): void {
@@ -690,24 +1037,23 @@ export class FastGroupSender {
 
   stop(): void {
     this.stopped = true;
-    this.clearH2PingTimer();
     this.stopH1Warmup();
-    if (this.h2ReconnectTimer) {
-      clearTimeout(this.h2ReconnectTimer);
-      this.h2ReconnectTimer = undefined;
-    }
     if (this.dnsRefreshTimer) {
       clearInterval(this.dnsRefreshTimer);
       this.dnsRefreshTimer = undefined;
     }
-    if (this.h2Session) {
-      try {
-        this.h2Session.destroy();
-      } catch {
-        // ignore teardown errors
+    for (const slot of this.slots) {
+      this.clearSlotPingTimers(slot);
+      this.clearSlotReconnectTimers(slot);
+      if (slot.session) {
+        try {
+          slot.session.destroy();
+        } catch {
+          // ignore teardown errors
+        }
+        slot.session = null;
+        slot.ready = false;
       }
-      this.h2Session = null;
-      this.h2Ready = false;
     }
     this.agent.destroy();
   }
@@ -750,9 +1096,9 @@ export class FastGroupSender {
     return String(msgId);
   }
 
-  private sendViaH2(useQuote: boolean, body: Buffer): Promise<FastSendResult> {
-    const wasReady = this.isHttp2Ready();
-    const session = this.ensureH2Session();
+  private sendViaH2Slot(slot: H2Slot, useQuote: boolean, body: Buffer): Promise<FastSendResult> {
+    const wasReady = this.isSlotReady(slot);
+    const session = this.ensureSlotSession(slot);
     if (!session) {
       return Promise.reject(Object.assign(new Error('HTTP/2 session unavailable'), { safeToFallback: true }));
     }
@@ -760,9 +1106,12 @@ export class FastGroupSender {
     return new Promise<FastSendResult>((resolve, reject) => {
       let settled = false;
       let responseStarted = false;
+      slot.inFlight++;
+
       const done = (err: Error | null, value?: FastSendResult) => {
         if (settled) return;
         settled = true;
+        slot.inFlight = Math.max(0, slot.inFlight - 1);
         if (err) reject(err);
         else resolve(value!);
       };
@@ -803,7 +1152,14 @@ export class FastGroupSender {
       stream.on('end', () => {
         try {
           const msgId = this.parseReplyPayload(statusCode, contentEncoding, Buffer.concat(chunks));
-          done(null, { msgId, reusedSocket: wasReady, protocol: 'h2' });
+          const pingRttMs = slot.lastPingRttMs !== null ? Number(slot.lastPingRttMs.toFixed(1)) : null;
+          done(null, {
+            msgId,
+            reusedSocket: wasReady,
+            protocol: 'h2',
+            edgeIp: slot.edgeLabel,
+            pingRttMs,
+          });
         } catch (err) {
           done(err instanceof Error ? err : new Error('Không đọc được phản hồi xác nhận từ Zalo.'));
         }
@@ -825,7 +1181,7 @@ export class FastGroupSender {
         const isRefused = stream.rstCode === http2Constants.NGHTTP2_REFUSED_STREAM;
         const canFallback =
           !responseStarted &&
-          (isRefused || SAFE_H2_RETRY_CODES.has(code) || (!wasReady && !this.h2Ready));
+          (isRefused || SAFE_H2_RETRY_CODES.has(code) || (!wasReady && !slot.ready));
         if (canFallback) {
           (err as Error & { safeToFallback?: boolean }).safeToFallback = true;
         }
@@ -869,6 +1225,7 @@ export class FastGroupSender {
         },
         (res) => {
           const reusedSocket = req.reusedSocket;
+          const remoteIp = res.socket?.remoteAddress ?? getCachedBestIp(this.hostname) ?? this.hostname;
           const closedByServer = res.headers.connection?.toLowerCase() === 'close';
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -885,7 +1242,7 @@ export class FastGroupSender {
                 Array.isArray(enc) ? enc[0] : enc,
                 Buffer.concat(chunks),
               );
-              done(null, { msgId, reusedSocket, protocol: 'h1' });
+              done(null, { msgId, reusedSocket, protocol: 'h1', edgeIp: remoteIp, pingRttMs: null });
             } catch (err) {
               done(err instanceof Error ? err : new Error('Không đọc được phản hồi xác nhận từ Zalo.'));
             }
@@ -960,15 +1317,28 @@ export class FastGroupSender {
     }
 
     const encrypted = fastEncodeAes(this.keyBuf, JSON.stringify(params));
-    const body = Buffer.from(`params=${encodeURIComponent(encrypted)}`, 'utf8');
+    const body = encodeBase64FormParam(encrypted);
 
     if (!this.h2Disabled) {
-      return this.sendViaH2(useQuote, body).catch((err: Error & { safeToFallback?: boolean }) => {
-        if (err && err.safeToFallback) {
+      const primary = this.pickBestH2Slot();
+      if (primary) {
+        return this.sendViaH2Slot(primary, useQuote, body).catch((err: Error & { safeToFallback?: boolean }) => {
+          if (!err || !err.safeToFallback) throw err;
+          // Safe pre-execution failover: try hot peer H2 slot first before falling back to HTTP/1.1.
+          const backup = this.pickBestH2Slot(primary.index);
+          if (backup && this.isSlotReady(backup)) {
+            return this.sendViaH2Slot(backup, useQuote, body).catch(
+              (err2: Error & { safeToFallback?: boolean }) => {
+                if (err2 && err2.safeToFallback) {
+                  return this.sendViaH1(path, body);
+                }
+                throw err2;
+              },
+            );
+          }
           return this.sendViaH1(path, body);
-        }
-        throw err;
-      });
+        });
+      }
     }
 
     return this.sendViaH1(path, body);

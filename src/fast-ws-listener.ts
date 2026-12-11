@@ -1,13 +1,17 @@
 import { createDecipheriv } from 'node:crypto';
+import type { Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { inflateRawSync, unzipSync } from 'node:zlib';
 import WebSocket from 'ws';
 import type { API, SendMessageQuote } from 'zca-js';
-import { cachedIpv4Lookup } from './fast-transport.js';
+import { cachedIpv4Lookup, probeHostRtt } from './fast-transport.js';
 import type { IncomingMessage, SessionEvents } from './types.js';
 
 const DEFAULT_PING_INTERVAL_MS = 30_000;
 const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+const WS_PROBE_TIMEOUT_MS = 800;
+const MAX_WS_PROBE_HOSTS = 5;
+const UNSAFE_INT_RE = /(?:[:[,]\s*)-?\d{16,}/;
 
 interface RawZaloGroupMsg {
   msgId?: string | number;
@@ -35,11 +39,14 @@ export function gcmAlgorithmForKey(keyBuf: Buffer): 'aes-128-gcm' | 'aes-192-gcm
 }
 
 /**
- * Native V8 JSON.parse that preserves 64-bit integer IDs (17-19 digits) verbatim
- * as strings using ES2024 JSON.parse reviver `context.source` (Node 22+),
- * without mutating message text or paying pure-JS json-bigint overhead.
+ * Native V8 JSON.parse that stays on the pure C++ fast path whenever no unquoted
+ * 16+ digit integer appears (99%+ of Zalo WS frames), and falls back to the ES2024
+ * reviver `context.source` only when an unsafe 64-bit integer is present.
  */
 export function safeParseZaloJson(raw: string): unknown {
+  if (!UNSAFE_INT_RE.test(raw)) {
+    return JSON.parse(raw);
+  }
   return JSON.parse(raw, (_key, value, context?: { source?: string }) => {
     if (typeof value === 'number' && !Number.isSafeInteger(value) && context?.source) {
       return context.source;
@@ -79,7 +86,11 @@ export function fastDecodeWsEvent(parsed: FastWsEnvelope, cipherKeyBuf: Buffer |
     return safeParseZaloJson(parsed.data);
   }
 
-  const rawBuf = Buffer.from(encryptType === 1 ? parsed.data : decodeURIComponent(parsed.data), 'base64');
+  const b64 =
+    encryptType === 1 || parsed.data.indexOf('%') === -1
+      ? parsed.data
+      : decodeURIComponent(parsed.data);
+  const rawBuf = Buffer.from(b64, 'base64');
   let decryptedBuf: Buffer = rawBuf;
 
   if (encryptType !== 1) {
@@ -179,14 +190,18 @@ export interface FastZaloListenerConfig {
   apiVersion: number;
   apiType: number;
   pingIntervalMs: number;
+  skipProbe?: boolean;
+  probeTimeoutMs?: number;
 }
 
 /**
  * Ultra-low-latency Zalo WebSocket listener:
+ * - Races TCP RTT probes across all Zalo WS endpoints/IPs to pin the lowest-latency ingress node
+ * - Enables TCP_NODELAY + TCP keep-alive directly on the underlying WebSocket socket
  * - Drops 100% of non-group-message frames (seen/delivered/typing/reactions/controls/DMs)
  *   in <1µs right after inspecting the 4-byte binary header.
- * - Disables redundant WS-level permessage-deflate (Zalo payloads are already zlib-compressed inside AES-GCM).
- * - Decodes cmd=521 group messages synchronously in native C++ (AES-GCM + zlib + V8 JSON.parse)
+ * - Disables redundant WS-level permessage-deflate (Zalo payloads are already gzip-compressed inside AES-GCM).
+ * - Decodes cmd=521 group messages synchronously in native C++ (AES-GCM + zlib + V8 JSON.parse fast-path)
  *   and dispatches directly into the message hot path on the same CPU tick.
  */
 export class FastZaloListener {
@@ -194,11 +209,21 @@ export class FastZaloListener {
   private cipherKeyBuf: Buffer | null = null;
   private pingTimer?: NodeJS.Timeout;
   private events: SessionEvents | null = null;
+  private wsUrls: string[];
   private urlIndex = 0;
   private useDeflateFallback = false;
   private openedOnce = false;
+  private probed = false;
+  private starting = false;
+  private startGen = 0;
 
-  constructor(private readonly config: FastZaloListenerConfig) {}
+  constructor(private readonly config: FastZaloListenerConfig) {
+    this.wsUrls = [...config.wsUrls];
+  }
+
+  getOrderedWsUrls(): string[] {
+    return [...this.wsUrls];
+  }
 
   static tryCreate(api: API): FastZaloListener | null {
     try {
@@ -245,9 +270,79 @@ export class FastZaloListener {
     this.events = events;
   }
 
+  private async probeAndRankWsUrls(): Promise<void> {
+    if (this.wsUrls.length === 0) return;
+
+    const hostMap = new Map<string, { hostname: string; port: number }>();
+    for (const rawUrl of this.wsUrls) {
+      try {
+        const parsed = new URL(rawUrl);
+        const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'ws:' ? 80 : 443;
+        const key = `${parsed.hostname}:${port}`;
+        if (!hostMap.has(key) && hostMap.size < MAX_WS_PROBE_HOSTS) {
+          hostMap.set(key, { hostname: parsed.hostname, port });
+        }
+      } catch {
+        // Ignore malformed URL entries.
+      }
+    }
+
+    if (hostMap.size === 0) return;
+    if (hostMap.size === 1) {
+      const only = hostMap.values().next().value!;
+      if (only.hostname === '127.0.0.1' || only.hostname === 'localhost') return;
+    }
+
+    const timeoutMs = this.config.probeTimeoutMs ?? WS_PROBE_TIMEOUT_MS;
+    const entries = [...hostMap.entries()];
+    const results = await Promise.all(
+      entries.map(async ([key, target]) => {
+        const probed = await probeHostRtt(target.hostname, target.port, timeoutMs);
+        return [key, probed?.rttMs ?? Infinity] as const;
+      }),
+    );
+
+    const rttByKey = new Map<string, number>(results);
+    const ranked = this.wsUrls
+      .map((url, idx) => {
+        let rtt = Infinity;
+        try {
+          const parsed = new URL(url);
+          const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'ws:' ? 80 : 443;
+          rtt = rttByKey.get(`${parsed.hostname}:${port}`) ?? Infinity;
+        } catch {
+          // Keep Infinity for invalid URLs.
+        }
+        return { url, idx, rtt };
+      })
+      .sort((a, b) => (a.rtt !== b.rtt ? a.rtt - b.rtt : a.idx - b.idx));
+
+    this.wsUrls = ranked.map((item) => item.url);
+    this.urlIndex = 0;
+  }
+
   start(): void {
-    if (this.ws) return;
-    const baseUrl = this.config.wsUrls[this.urlIndex % this.config.wsUrls.length]!;
+    if (this.ws || this.starting) return;
+    this.starting = true;
+    const gen = ++this.startGen;
+
+    if (!this.probed && !this.config.skipProbe) {
+      this.probed = true;
+      void this.probeAndRankWsUrls()
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.startGen !== gen || !this.starting) return;
+          this.openSocket(gen);
+        });
+      return;
+    }
+
+    this.openSocket(gen);
+  }
+
+  private openSocket(gen: number): void {
+    if (this.startGen !== gen || !this.starting || this.ws) return;
+    const baseUrl = this.wsUrls[this.urlIndex % this.wsUrls.length]!;
     const wsUrl = buildWsUrl(baseUrl, this.config.apiVersion, this.config.apiType);
     const parsedHost = new URL(wsUrl).host;
     let openedThisSocket = false;
@@ -269,11 +364,17 @@ export class FastZaloListener {
       },
     });
     this.ws = ws;
+    this.starting = false;
 
     ws.on('open', () => {
       if (this.ws !== ws) return;
       openedThisSocket = true;
       this.openedOnce = true;
+      const rawSocket = (ws as unknown as { _socket?: Socket })._socket;
+      if (rawSocket && typeof rawSocket.setNoDelay === 'function') {
+        rawSocket.setNoDelay(true);
+        rawSocket.setKeepAlive?.(true, 10_000);
+      }
       this.events?.connected();
     });
 
@@ -294,8 +395,8 @@ export class FastZaloListener {
         // Fallback safety: if endpoint requires permessage-deflate negotiation, enable on retry.
         this.useDeflateFallback = true;
       }
-      if (!openedThisSocket && this.config.wsUrls.length > 1) {
-        this.urlIndex = (this.urlIndex + 1) % this.config.wsUrls.length;
+      if (!openedThisSocket && this.wsUrls.length > 1) {
+        this.urlIndex = (this.urlIndex + 1) % this.wsUrls.length;
       }
       this.events?.closed(code);
     });
@@ -401,6 +502,8 @@ export class FastZaloListener {
   }
 
   stop(): void {
+    this.startGen++;
+    this.starting = false;
     const ws = this.ws;
     this.reset();
     if (ws) {

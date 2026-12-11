@@ -192,26 +192,35 @@ export class MessageHub {
         ? incoming.content.slice(0, MAX_CONTENT_LENGTH)
         : incoming.content;
     const fastEval = fastMatchFilter(compiled, incoming.threadId, content);
-
-    const target: ReplyTarget = {
-      threadId: incoming.threadId,
-      isGroup: incoming.isGroup,
-      senderId: incoming.senderId,
-      senderName: incoming.senderName,
-      quote: incoming.quote,
-    };
-
     const shouldAutoAccept = fastEval.matched && settings.autoAccept;
 
     // HOT PATH FIRST: launch TLS/HTTP2 write BEFORE highlight arrays, UUID allocation, or SSE!
+    let target: ReplyTarget | null = null;
     let autoPromise: Promise<ReplyReceipt> | null = null;
     let autoLocalMs: number | null = null;
     if (shouldAutoAccept) {
+      target = {
+        threadId: incoming.threadId,
+        isGroup: incoming.isGroup,
+        senderId: incoming.senderId,
+        senderName: incoming.senderName,
+        quote: incoming.quote,
+      };
       autoPromise = session.replyMessage(target, settings.replyText, true, false);
       autoLocalMs = Number((performance.now() - hrStart).toFixed(2));
+    } else {
+      target = {
+        threadId: incoming.threadId,
+        isGroup: incoming.isGroup,
+        senderId: incoming.senderId,
+        senderName: incoming.senderName,
+        quote: incoming.quote,
+      };
     }
 
     const evalResult = collectFilterDetails(compiled, fastEval);
+    const rawLag = receivedAt - incoming.timestamp;
+    const wsLagMs = Number.isFinite(rawLag) && rawLag >= 0 && rawLag <= 60_000 ? Math.round(rawLag) : null;
 
     const message: FeedMessage = {
       id: randomUUID(),
@@ -234,7 +243,10 @@ export class MessageHub {
       replyLatencyMs: null,
       replyLocalMs: autoLocalMs,
       decodeMs: incoming.decodeMs ?? null,
+      wsLagMs,
       replyProtocol: null,
+      replyEdgeIp: null,
+      replyPingMs: null,
       replyReusedSocket: null,
       replyTextUsed: null,
       replyError: null,
@@ -315,6 +327,8 @@ export class MessageHub {
       entry.message.replyError = null;
       entry.message.replyLocalMs = localMs;
       entry.message.replyProtocol = receipt.protocol ?? null;
+      entry.message.replyEdgeIp = receipt.edgeIp ?? null;
+      entry.message.replyPingMs = typeof receipt.pingRttMs === 'number' ? receipt.pingRttMs : null;
       entry.message.replyReusedSocket = receipt.reusedSocket ?? null;
       entry.message.replyLatencyMs = Math.max(1, Math.round(performance.now() - hrStart));
       entry.message.repliedAt = Date.now();

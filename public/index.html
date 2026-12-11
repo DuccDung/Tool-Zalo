@@ -1326,11 +1326,18 @@
       if (m.status === 'accepted') {
         const latency = m.replyLatencyMs !== null ? `${m.replyLatencyMs}ms` : 'OK';
         const modeTxt = m.replyMode === 'auto' ? 'Tự động nhận' : 'Nhận thủ công';
-        const protoTxt = m.replyProtocol === 'h2' ? ' · HTTP/2' : m.replyProtocol === 'h1' ? ' · HTTP/1.1' : '';
+        const protoLabel = m.replyProtocol === 'h2' ? 'HTTP/2' : m.replyProtocol === 'h1' ? 'HTTP/1.1' : '';
+        const edgeMeta = [];
+        if (m.replyEdgeIp) edgeMeta.push(m.replyEdgeIp);
+        if (typeof m.replyPingMs === 'number') edgeMeta.push(`Ping ${m.replyPingMs}ms`);
+        const protoTxt = protoLabel
+          ? ` · ${protoLabel}${edgeMeta.length ? ` (${edgeMeta.join(' · ')})` : ''}`
+          : '';
+        const wsLagTxt = typeof m.wsLagMs === 'number' ? ` · WS lag: ${m.wsLagMs}ms` : '';
         const decodeTxt = typeof m.decodeMs === 'number' ? ` · Giải mã: ${m.decodeMs}ms` : '';
         const localTxt = m.replyLocalMs !== null ? ` · Xử lý máy: ${m.replyLocalMs}ms` : '';
         const sockTxt = m.replyReusedSocket === true ? ' · Socket nóng' : m.replyReusedSocket === false ? ' · Socket mới' : '';
-        const title = `${modeTxt}${protoTxt}${decodeTxt}${localTxt} · Tổng Zalo: ${latency}${sockTxt}`;
+        const title = `${modeTxt}${protoTxt}${wsLagTxt}${decodeTxt}${localTxt} · Tổng Zalo: ${latency}${sockTxt}`;
         actionHtml = `<span class="accepted-pill" title="${escapeHtml(title)}">✓ ${latency}</span>`;
       } else if (m.status === 'accepting') {
         actionHtml = `<button type="button" class="accept-btn" disabled>Đang gửi…</button>`;

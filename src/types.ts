@@ -93,6 +93,8 @@ export interface ReplyReceipt {
   msgId: string;
   reusedSocket?: boolean;
   protocol?: 'h2' | 'h1';
+  edgeIp?: string;
+  pingRttMs?: number | null;
 }
 
 export interface ZaloLiveSession {
@@ -161,7 +163,10 @@ export interface FeedMessage {
   replyLatencyMs: number | null;
   replyLocalMs: number | null;
   decodeMs: number | null;
+  wsLagMs: number | null;
   replyProtocol: 'h2' | 'h1' | null;
+  replyEdgeIp: string | null;
+  replyPingMs: number | null;
   replyReusedSocket: boolean | null;
   replyTextUsed: string | null;
   replyError: string | null;

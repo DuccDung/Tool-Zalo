@@ -78,10 +78,17 @@ class MockLiveSession implements ZaloLiveSession {
       throw new Error('Zalo timeout');
     }
     this.replied.push({ target, text, quote, mention });
-    return { msgId: `reply-${this.replied.length}`, reusedSocket: true, protocol: 'h2' as const };
+    return {
+      msgId: `reply-${this.replied.length}`,
+      reusedSocket: true,
+      protocol: 'h2' as const,
+      edgeIp: '49.213.114.19',
+      pingRttMs: 3.2,
+    };
   }
 
   emitGroupText(groupId: string, msgId: string, senderId: string, senderName: string, content: string): void {
+    const ts = Date.now() - 25;
     const msg: Omit<IncomingMessage, 'ownerId' | 'botId' | 'botAccountId'> = {
       msgId,
       cliMsgId: `cli-${msgId}`,
@@ -91,7 +98,7 @@ class MockLiveSession implements ZaloLiveSession {
       senderId,
       senderName,
       content,
-      timestamp: Date.now(),
+      timestamp: ts,
       quote: {
         content,
         msgType: 'webchat',
@@ -99,7 +106,7 @@ class MockLiveSession implements ZaloLiveSession {
         uidFrom: senderId,
         msgId,
         cliMsgId: `cli-${msgId}`,
-        ts: String(Date.now()),
+        ts: String(ts),
         ttl: 0,
       },
     };
@@ -471,7 +478,7 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(addedMsg.matched, true);
       assert.equal(receivedEvents.filter((e) => e.event === 'messages').length, snapshotCountBefore);
 
-      // Accepting order must stream as `msg_update` delta with protocol='h2'!
+      // Accepting order must stream as `msg_update` delta with protocol='h2', edgeIp, pingRttMs, and wsLagMs!
       const acc = await fetch(`${base}/api/messages/${addedMsg.id}/accept`, {
         method: 'POST',
         headers: { Cookie: cookie },
@@ -479,10 +486,20 @@ describe('MessageHub & Phase 2 HTTP/SSE APIs', () => {
       assert.equal(acc.status, 200);
       await waitFor(() => receivedEvents.some((e) => e.event === 'msg_update'));
       const updEvent = receivedEvents.find((e) => e.event === 'msg_update')!;
-      const updatedMsg = updEvent.data.message as { id: string; status: string; replyProtocol: string };
+      const updatedMsg = updEvent.data.message as {
+        id: string;
+        status: string;
+        replyProtocol: string;
+        replyEdgeIp: string;
+        replyPingMs: number;
+        wsLagMs: number;
+      };
       assert.equal(updatedMsg.id, addedMsg.id);
       assert.equal(updatedMsg.status, 'accepted');
       assert.equal(updatedMsg.replyProtocol, 'h2');
+      assert.equal(updatedMsg.replyEdgeIp, '49.213.114.19');
+      assert.equal(updatedMsg.replyPingMs, 3.2);
+      assert.equal(typeof updatedMsg.wsLagMs === 'number' && updatedMsg.wsLagMs >= 20, true);
 
       sseAbort.abort();
       await pump;
